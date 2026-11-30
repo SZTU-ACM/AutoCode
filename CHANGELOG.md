@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-11-30
+
+### Added
+
+- **#1 题面结构完整性与时空限制硬审计（`audit_constraints.py`、`audit_discovery.py`、`audit.py`）**：
+  - 新增正文样例代码块（code fence）与编号/磁盘样例对齐检查，以及输入变量范围完备性检查（支持多子任务并集与逗号并列符号上界 `1 <= u, v <= n`）。
+  - 新增 `statement_limits_missing` 门控与 `limits_source` 溯源（区分 `config` / `statement` / `default_fallback`），在 `--strict` 模式下阻断结构化题面缺失显式时空限制或存在硬性题面缺陷的问题包。
+- **#2 多进程通信题识别与协议边界一致性探针（`audit_discovery.py`、`audit_constraints.py`、`audit_standalone.py`）**：
+  - 新增自定义多进程通信判题器（`tpj.cc` 等使用 `fork` / `pipe` / `FILE*` 数组 / `argv[1]` 角色的交互架构）检测，跳过不兼容的裸 stdin ASan 运行与内建 `TO`/`FROM` 多路复用路径。
+  - 新增题面交互协议参数值域与判题器源码区间检查的一致性交叉校验（如 `[0, 2^{32})` 与 `tpj.cc` `[1, 4]` 冲突时直接阻断）。
+- **#3 红队对抗原型清单升级（`agents/autocode-redteam-auditor.md`、`skills/redteam-hacking/SKILL.md`、`rules/AGENTS.md`）**：
+  - 补充必测对抗错解原型清单：短奇环截断（`<= 3/5/7`）、SPFA 4 件套（`SLF+Swap` / `LLL+SLF` / `mcfx` / 乱序邻接表）、`2.5–3x` 分治阈值膨胀+截断、单模/`uint32` 哈希碰撞（含 `[1, 0]` 与 `[0, base]`、Thue-Morse）、双向 Beam Search 与协议正向边界探针。
+- **#4 变异测试增强与差分 Fuzz 等价过滤（`utils/mutation.py`、`workflow/models.py`、`tools/schemas.py`、`cli/audit.py`）**：
+  - 将默认 `mutation_budget` 提升至 `16`（CLI/Schema 新增 `--mutation-budget` / `AuditGates.mutation_budget`），新增 `constant_offset_cmp`（`±1` 边界偏移）变异算子。
+  - 新增容器容量冗余静态过滤（排除 `MAXA`/`MAXW`/`MAXVAL` 等值域常量）以及基于生成器 + 标程（及可选 validator/checker）的 200 组差分 Fuzz 等价变异过滤器（`fuzz_equivalent_mutants`）。
+- **#5 多变量全边界覆盖审计与小常数列去噪（`verify_static_checks.py`、`audit_signals.py`、`audit.py`）**：
+  - 新增 `_check_boundary_coverage`，校验题面声明的各首行输入变量 `[L_v, R_v]` 最小/最大极值在测试集中的覆盖情况（`--strict` 阻断缺失下界）。
+  - 在 2D 联合区间检查中过滤小常数递推参数及模数/进制类参数（`mod`/`modulo`/`base`），消除无关参数误报。
+
+### Changed
+
+- **#6 经验复杂度拟合降噪与题解复杂度回退（`tools/complexity.py`、`utils/ratio_analyzer.py`、`audit_standalone.py`）**：
+  - 优化标程复杂度注释过滤（剥离暴力/小规模子句）并新增 `extract_tutorial_complexity` 回退解析（跟踪暴力章节标题层级避免误采）。
+  - `ratio_analyzer.py` 新增低耗时常数主导（Rule A：`verified_fast_constant_dominated`，同时适配 `cpu_time_ms` 与 Linux `perf` `instruction_count`）与严优于声明上界（Rule B：`verified_below_claimed_upper_bound`）两类安全通过判定，同时保留超上界 `ratio_mismatch` 阻断。
+- **#7 赛题目录发现与语义化命名兼容（`audit_discovery.py`、`verify_static_checks.py`）**：
+  - 发现引擎支持嵌套标程目录（如 `solution/std/std.cpp`）、`data/generate.cpp` 及根目录 `statement.md`。
+  - `_check_file_count` 在 standalone 模式下兼容成对语义化命名（如 `deep_chain.in`）与前导序号语义化命名（如 `01_carpet_full.in`、`01_a.in`/`01_b.in`）。
+
 ## [4.1.1] - 2026-11-27
 
 ### Fixed

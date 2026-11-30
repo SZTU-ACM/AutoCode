@@ -39,12 +39,14 @@ from ..workflow import (
     manifest_is_interactive,
     manifest_uses_testlib_checker,
 )
+from .audit_constraints import _audit_protocol_boundary_consistency
 from .audit_signals import _AuditSignalsMixin
 from .complexity import (
     estimate_static_complexity,
     extract_claimed_complexity,
     extract_dominant_var_max,
     extract_n_max_from_constraints,
+    extract_tutorial_complexity,
 )
 from .stress_test import _has_sanitizer_diagnostic
 from .test_verify import ProblemVerifyTestsTool
@@ -69,6 +71,7 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
         blocking: list[dict[str, str]],
         warnings: list[dict[str, str]],
         run_mutation: bool = False,
+        mutation_budget: int | None = None,
         strict: bool = False,
         staged_tests_dir: Path | None = None,
         staged_answer_ext: str | None = None,
@@ -253,10 +256,13 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 spj_checker = manifest_uses_testlib_checker(manifest)
 
                 judge_ready = True
+                is_custom_comm_abi = False
                 interactor_override: str | None = None
                 checker_override: str | None = None
+                protocol_judge_src: Path | None = None
                 if is_interactive:
                     int_src = self._find_interactor_source(problem_path, standalone=True)
+                    protocol_judge_src = int_src
                     if int_src is not None:
                         tmp_int = os.path.join(tmp_bin_dir, f"interactor{exe_ext}")
                         icomp = await compile_cpp(
@@ -287,6 +293,8 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                     if comm_mode != "grader_linked":
                         comm_rel = resolve_communicator_source_existing(str(problem_path), manifest)
                         comm_src = self._safe_file(problem_path, comm_rel) if comm_rel else None
+                        protocol_judge_src = comm_src
+                        is_custom_comm_abi = self._is_custom_external_communicator(comm_src)
                         if comm_src is not None:
                             tmp_comm = os.path.join(tmp_bin_dir, f"communicator{exe_ext}")
                             ccomp = await compile_cpp(
@@ -339,6 +347,25 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                         except (ValueError, RuntimeError, OSError):
                             pass
                     judge_ready = checker_override is not None
+
+                # 1.5 Protocol boundary positive-probe consistency check (statement [L, R] vs judge guards)
+                if (is_interactive or is_comm) and protocol_judge_src is not None:
+                    stmt_file_p = self._safe_file(problem_path, manifest.statement_path)
+                    if stmt_file_p is not None:
+                        stmt_txt = stmt_file_p.read_text(encoding="utf-8", errors="replace")
+                        pb_res = _audit_protocol_boundary_consistency(stmt_txt, protocol_judge_src)
+                        quality_signals["protocol_boundary_probe"] = {
+                            "executed": bool(pb_res.get("executed")),
+                            "passed": bool(pb_res.get("passed", True)),
+                            "evidence": pb_res,
+                        }
+                        for mm in pb_res.get("mismatches", []):
+                            blocking.append(
+                                {
+                                    "gate": "protocol_boundary_probe",
+                                    "reason": str(mm.get("reason") or "protocol boundary range mismatch"),
+                                }
+                            )
 
                 # 2. Main solution: prefer fresh temp compilation from source (avoids stale/cross-OS binaries)
                 grader_extra_srcs: list[str] | None = None
@@ -400,7 +427,19 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                         sol_ready = True
 
                 std_timings_live: dict[str, float] | None = None
-                if sol_ready and judge_ready:
+                if is_comm and is_custom_comm_abi:
+                    if sol_ready and judge_ready:
+                        abi_reason = (
+                            "custom external multi-process communicator ABI (FIFO/fork args) detected; "
+                            "judge and participant solution compiled cleanly, skipped AutoCode TO/FROM mux run"
+                        )
+                    else:
+                        abi_reason = (
+                            "custom external multi-process communicator ABI (FIFO/fork args) detected; "
+                            "skipped AutoCode TO/FROM mux run"
+                        )
+                    warnings.append({"gate": "answer_consistency", "reason": abi_reason})
+                elif sol_ready and judge_ready:
                     ans_res = await verifier._check_answer_consistency(
                         str(problem_path),
                         str(tests_dir),
@@ -459,7 +498,7 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 )
 
                 # 2.6 Isolated empirical complexity probe strictly in tmp_bin_dir (non-protocol only)
-                await self._run_standalone_empirical_check(
+                gen_override = await self._run_standalone_empirical_check(
                     problem_path=problem_path,
                     tmp_bin_dir=tmp_bin_dir,
                     manifest=manifest,
@@ -532,7 +571,9 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                                 "reason": compile_fail_reason,
                             }
                         )
-                if judge_ready and (compiled_wrongs or manifest.quality_gates.require_wrong_solution_kill):
+                if judge_ready and not (is_comm and is_custom_comm_abi) and (
+                    compiled_wrongs or manifest.quality_gates.require_wrong_solution_kill
+                ):
                     wrong_res = await verifier._check_wrong_solution_kill(
                         problem_dir=str(problem_path),
                         tests_dir=str(tests_dir),
@@ -579,18 +620,27 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                     run_mutation
                     and sol_src is not None
                     and sol_src.suffix.lower() != ".py"
+                    and not (is_comm and is_custom_comm_abi)
                     and not any(b.get("gate") == "path_containment" for b in blocking)
                 ):
+                    eff_mut_budget = (
+                        max(1, min(32, int(mutation_budget)))
+                        if mutation_budget is not None
+                        else manifest.audit_gates.mutation_budget
+                    )
                     mut_res = await run_mutation_testing(
                         str(problem_path),
                         str(raw_tests_dir),
                         manifest=manifest,
                         sol_source=sol_src,
                         answer_ext=answer_ext,
-                        budget=manifest.audit_gates.mutation_budget,
+                        budget=eff_mut_budget,
                         verify_with_checker=spj_checker,
                         checker_bin=checker_override,
                         interactor_bin=interactor_override,
+                        generator_bin=gen_override,
+                        std_bin=sol_override,
+                        validator_bin=val_exe_path,
                     )
                     quality_signals["mutation_testing"] = {
                         "executed": bool(mut_res.get("executed")),
@@ -800,7 +850,7 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
         quality_signals: dict[str, dict],
         blocking: list[dict[str, str]],
         warnings: list[dict[str, str]],
-    ) -> None:
+    ) -> str | None:
         """Run isolated empirical complexity verification strictly inside ``tmp_bin_dir``."""
         if is_protocol:
             quality_signals["empirical_complexity"] = {
@@ -810,9 +860,9 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 "passed": True,
                 "evidence": {"status": "not_applicable", "reason": "isolated standalone empirical complexity is for non-protocol problems"},
             }
-            return
+            return None
         if sol_src is None or sol_override is None or sol_src.suffix.lower() == ".py":
-            return
+            return None
 
         gen_src = self._find_generator_source(problem_path, standalone=True)
         if gen_src is None:
@@ -823,7 +873,7 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 "passed": True,
                 "evidence": {"status": "no_generator", "reason": "generator source not found"},
             }
-            return
+            return None
 
         tmp_gen = os.path.join(tmp_bin_dir, f"gen{exe_ext}")
         gcomp = await compile_cpp(
@@ -845,23 +895,34 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 },
             }
             warnings.append({"gate": "empirical_complexity", "reason": f"standalone generator build skipped: {err_msg}"})
-            return
+            return None
 
         try:
             sol_code = sol_src.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return
+            return tmp_gen
 
         explicit_claimed: str | None = None
+        claimed_source = "explicit"
         emp_cfg = manifest.empirical_complexity
         if emp_cfg is not None and isinstance(emp_cfg.claimed_complexity, str) and emp_cfg.claimed_complexity.strip():
             explicit_claimed = emp_cfg.claimed_complexity.strip()
         if not explicit_claimed:
             explicit_claimed = extract_claimed_complexity(sol_code)
+        if not explicit_claimed:
+            tut_path = self._safe_file(problem_path, manifest.tutorial_path)
+            if tut_path is not None:
+                try:
+                    tut_text = tut_path.read_text(encoding="utf-8", errors="replace")
+                    tut_comp = extract_tutorial_complexity(tut_text)
+                    if tut_comp:
+                        explicit_claimed = tut_comp
+                        claimed_source = "tutorial"
+                except OSError:
+                    pass
 
         if explicit_claimed:
             claimed_complexity = explicit_claimed
-            claimed_source = "explicit"
         else:
             static_est, _ = estimate_static_complexity(sol_code)
             claimed_complexity = static_est if static_est != "unknown" else "O(n)"
@@ -946,7 +1007,7 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                         "reason": f"standalone empirical generator probe skipped: {exc}",
                     }
                 )
-                return
+                return tmp_gen
 
             if idx == 0:
                 await DynamicExecutionMonitor.run_monitored_process(
@@ -1026,10 +1087,11 @@ class _AuditStandaloneMixin(_AuditSignalsMixin):
                 or verdict_dict.get("message")
                 or "empirical complexity verification failed"
             )
-            if claimed_source == "explicit" or verdict_dict.get("verdict") in (
+            if claimed_source in ("explicit", "tutorial") or verdict_dict.get("verdict") in (
                 "timeout_at_scale",
                 "mle_at_scale",
             ):
                 blocking.append({"gate": "empirical_complexity", "reason": failure_reason})
             else:
                 warnings.append({"gate": "empirical_complexity", "reason": failure_reason})
+        return tmp_gen

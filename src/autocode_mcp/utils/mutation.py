@@ -34,7 +34,7 @@ from .communication_runner import (
     resolve_grader_source_existing,
     safe_resolve_under_root,
 )
-from .compiler import compile_cpp, resolve_effective_compiler, run_binary
+from .compiler import compile_cpp, resolve_effective_compiler, run_binary, run_binary_with_args
 from .judge_runner import InteractiveRunner
 from .platform import get_exe_extension
 from .problem_layout import discover_test_pairs
@@ -56,6 +56,7 @@ _MUTATION_RULES: list[tuple[str, re.Pattern[str], str]] = [
 _CATEGORY_PRIORITY: list[str] = [
     "relational_le_to_lt",
     "relational_ge_to_gt",
+    "constant_offset_cmp",
     "hybrid_threshold_escalation",
     "type_narrowing_ll_to_int",
     "mod_removal",
@@ -1152,6 +1153,118 @@ def _build_byte_to_char_map(code: str) -> list[int]:
     return mapping
 
 
+_CMP_EXPR_OFFSET_RE = re.compile(
+    r"(?<![A-Za-z0-9_<>:!=\-])(<=|>=|<|>)(?![<>=])\s*([A-Za-z_][A-Za-z0-9_.]*(?:\s*\([^;()\n]*\))?)\s*([+-])\s*([1-8])(?![.\dA-Za-z_])"
+)
+_CMP_LITERAL_RHS_RE = re.compile(
+    r"(?<![A-Za-z0-9_<>:!=\-])(<=|>=|<|>)(?![<>=])\s*(0|1|2)(?![.\dA-Za-z_])"
+)
+
+
+def _extract_constant_offset_cmp_candidates(
+    code: str,
+    masked: str,
+    *,
+    ast_backend: str,
+    dead_or_ident_fn: Any,
+) -> list[_CandidateEdit]:
+    """Generate ``constant_offset_cmp`` (±1 RHS comparison constant) candidates."""
+    out: list[_CandidateEdit] = []
+    lines = code.splitlines(keepends=True)
+    acc = 0
+    seen_line_edits: set[tuple[int, str]] = set()
+    for line_idx, raw_line in enumerate(lines):
+        l_start = acc
+        acc += len(raw_line)
+        l_end = acc
+        if not raw_line.strip() or _SKIP_LINE_RE.match(raw_line):
+            continue
+        masked_line = masked[l_start:l_end]
+        if not masked_line.strip() or _IO_LINE_RE.search(masked_line):
+            continue
+        if re.search(r"\b(?:return|exit|argc)\b", masked_line):
+            continue
+
+        # 1. Expression offset on RHS of comparison: `b.size() < k - 2` -> `< k - 3`, `< k - 1`
+        for m in _CMP_EXPR_OFFSET_RE.finditer(masked_line):
+            prefix = masked_line[: m.start()]
+            if _TEMPLATE_PREFIX_RE.search(prefix):
+                continue
+            lhs_var = m.group(2).strip()
+            sign = m.group(3)
+            const_val = int(m.group(4))
+            rhs_s = l_start + m.start(4)
+            rhs_e = l_start + m.end(4)
+            # Only mutate genuine comparison lines (inside `if` / `while` / `for` / ternary)
+            if not re.search(r"\b(?:if|while|for)\s*\(|\?", masked_line[: m.end()]):
+                continue
+            eq_reason = dead_or_ident_fn(rhs_s)
+            offsets = (const_val + 1, const_val - 1) if const_val > 1 else (2,)
+            if sign == "-":
+                # `< k - 2` -> `< k - 3` (tighter), then `< k - 1` (looser)
+                offsets = (const_val + 1, const_val - 1) if const_val > 1 else (2, 0)
+            for new_c in offsets:
+                repl = str(new_c)
+                if (line_idx, f"off:{lhs_var}:{sign}:{repl}") in seen_line_edits and eq_reason is None:
+                    continue
+                if eq_reason is None:
+                    seen_line_edits.add((line_idx, f"off:{lhs_var}:{sign}:{repl}"))
+                out.append(
+                    _CandidateEdit(
+                        start=rhs_s,
+                        end=rhs_e,
+                        replacement=repl,
+                        mutation_type="constant_offset_cmp",
+                        category="boundary",
+                        ast_backend=ast_backend,
+                        equivalent_reason=eq_reason,
+                    )
+                )
+
+        # 2. Direct small constant RHS: `x > 0` -> `x > 1`, `x >= 1` -> `x >= 2`
+        for m in _CMP_LITERAL_RHS_RE.finditer(masked_line):
+            prefix = masked_line[: m.start()]
+            if _TEMPLATE_PREFIX_RE.search(prefix):
+                continue
+            if not re.search(r"\b(?:if|while|for)\s*\(|\?", masked_line[: m.end()]):
+                continue
+            # Avoid `i = 0; i < 1` loop trivial false positive where literal follows comma/template
+            if prefix.rstrip().endswith((",", "::", "operator")):
+                continue
+            op = m.group(1)
+            lit = int(m.group(2))
+            rhs_s = l_start + m.start(2)
+            rhs_e = l_start + m.end(2)
+            repl_vals: tuple[str, ...]
+            if lit == 0:
+                if op in (">", ">=", "<="):
+                    repl_vals = ("1",)
+                else:  # `< 0` -> `< 1`
+                    repl_vals = ("1",)
+            elif lit == 1:
+                repl_vals = ("2", "0") if op in (">=", "<") else ("2",)
+            else:  # lit == 2
+                repl_vals = ("3", "1")
+            eq_reason = dead_or_ident_fn(rhs_s)
+            for repl in repl_vals[:1]:
+                if (line_idx, f"lit:{op}:{repl}") in seen_line_edits and eq_reason is None:
+                    continue
+                if eq_reason is None:
+                    seen_line_edits.add((line_idx, f"lit:{op}:{repl}"))
+                out.append(
+                    _CandidateEdit(
+                        start=rhs_s,
+                        end=rhs_e,
+                        replacement=repl,
+                        mutation_type="constant_offset_cmp",
+                        category="boundary",
+                        ast_backend=ast_backend,
+                        equivalent_reason=eq_reason,
+                    )
+                )
+    return out
+
+
 def _extract_candidates(
     code: str,
     *,
@@ -1250,6 +1363,22 @@ def _extract_candidates(
                         eq_reason = "cin_read_loop_eof_ub"
                 if eq_reason is None and kind in _RELATIONAL_KINDS:
                     eq_reason = _check_relational_equivalence(masked, abs_s, abs_e, kind)
+                if eq_reason is None and kind in ("relational_le_to_lt", "relational_lt_to_le") and n_max is not None:
+                    # Over-provisioned sieve/table capacity upper-bound (e.g. `<= MAXV` where `MAXV > n_max + 2`)
+                    after_tok = re.match(r"^\s*([A-Za-z_]\w*|\d+)", masked[abs_e : abs_e + 32])
+                    if after_tok:
+                        tok_cap = after_tok.group(1)
+                        cap_val = int(tok_cap) if tok_cap.isdigit() else int_constants.get(tok_cap)
+                        is_value_domain_cap = bool(
+                            re.search(r"^(?:MAX_?(?:A|W|VAL|C|K|X)|VAL_?MAX)", tok_cap, re.IGNORECASE)
+                        )
+                        if (
+                            cap_val is not None
+                            and cap_val >= n_max + 10
+                            and not is_value_domain_cap
+                            and (tok_cap.isdigit() or re.search(r"^(?:MAX|LIM|CAP|SZ|NMAX)", tok_cap, re.IGNORECASE))
+                        ):
+                            eq_reason = "overprovisioned_capacity_bound"
                 if (line_idx, kind) in seen_line_kind and eq_reason is None:
                     continue
                 if eq_reason is None:
@@ -1265,6 +1394,16 @@ def _extract_candidates(
                         equivalent_reason=eq_reason,
                     )
                 )
+
+    # 1b. Boundary operator: comparison RHS constant +-1 offset (e.g. `x > 0` -> `x > 1`, `< k - 2` -> `< k - 3`)
+    candidates.extend(
+        _extract_constant_offset_cmp_candidates(
+            code,
+            masked,
+            ast_backend=ast_backend,
+            dead_or_ident_fn=_dead_or_ident_reason,
+        )
+    )
 
     # 2. Semantic operator: long long -> int narrowing (prioritized + value-range safe filtering)
     seen_ll_lines: set[int] = set()
@@ -1720,7 +1859,7 @@ def filter_equivalent_mutants(
 def generate_cpp_mutants_report(
     code: str,
     *,
-    budget: int = 6,
+    budget: int = 16,
     filter_equivalent: bool = True,
     n_max: int | None = None,
 ) -> dict[str, Any]:
@@ -1780,7 +1919,7 @@ def generate_cpp_mutants_report(
 def generate_cpp_mutants(
     code: str,
     *,
-    budget: int = 6,
+    budget: int = 16,
     filter_equivalent: bool = True,
     stats_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1862,6 +2001,108 @@ def _read_bounded_text(path: Path, max_bytes: int = _MAX_MUTATION_FILE_BYTES) ->
         return None
 
 
+async def _run_fuzz_equivalence_filter(
+    *,
+    survivors: list[dict[str, Any]],
+    survivor_bins: dict[str, Path],
+    tmp_dir: str,
+    generator_bin: str,
+    std_bin: str,
+    validator_bin: str | None,
+    checker_bin: str | None,
+    rounds: int,
+    per_mutant_sec: float,
+    mem_mb: float,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fuzz survivor mutants on up to ``rounds`` small generator cases vs ``std_bin``."""
+    target_rounds = max(20, min(int(rounds), 200))
+    fuzz_inputs: list[tuple[str, str]] = []  # (inp_text, std_out)
+    gen_deadline = time.monotonic() + 3.5
+    consecutive_gen_fails = 0
+    arg_mode: Literal["std6", "n1"] = "std6"
+
+    for r_idx in range(target_rounds):
+        if time.monotonic() >= gen_deadline:
+            break
+        seed = str(10001 + r_idx)
+        n_val = str(1 + (r_idx % 20))
+        gen_args = [seed, "1", "1", "20", "1", "1"] if arg_mode == "std6" else [seed, n_val]
+        gres = await run_binary_with_args(
+            generator_bin, gen_args, timeout=1.0, memory_mb=mem_mb, cwd=tmp_dir
+        )
+        if not gres.success or not gres.stdout.strip():
+            consecutive_gen_fails += 1
+            if consecutive_gen_fails >= 3:
+                if arg_mode == "std6":
+                    arg_mode = "n1"
+                    consecutive_gen_fails = 0
+                    continue
+                return [], "generator_incompatible"
+            continue
+        consecutive_gen_fails = 0
+        inp_text = gres.stdout
+        if validator_bin is not None:
+            vres = await run_binary(validator_bin, inp_text, timeout=1.0, memory_mb=mem_mb, cwd=tmp_dir)
+            if not vres.success:
+                continue
+        sres = await run_binary(std_bin, inp_text, timeout=1.5, memory_mb=mem_mb, cwd=tmp_dir)
+        if not sres.success or sres.timed_out:
+            continue
+        fuzz_inputs.append((inp_text, sres.stdout))
+
+    if len(fuzz_inputs) < 20:
+        return [], f"insufficient_fuzz_inputs ({len(fuzz_inputs)})"
+
+    fuzz_equiv: list[dict[str, Any]] = []
+    for row in survivors:
+        mut_id = str(row["id"])
+        mut_bin = survivor_bins.get(mut_id)
+        if mut_bin is None or not mut_bin.is_file():
+            continue
+        m_deadline = time.monotonic() + max(0.5, float(per_mutant_sec))
+        killed_round: int | None = None
+        completed_rounds = 0
+        for f_idx, (inp_text, std_out) in enumerate(fuzz_inputs, start=1):
+            if time.monotonic() >= m_deadline:
+                break
+            mres = await run_binary(
+                str(mut_bin), inp_text, timeout=1.0, memory_mb=mem_mb, cwd=tmp_dir
+            )
+            completed_rounds = f_idx
+            if mres.timed_out or not mres.success:
+                killed_round = f_idx
+                break
+            if checker_bin:
+                in_p = Path(tmp_dir) / "fuzz_in.txt"
+                out_p = Path(tmp_dir) / "fuzz_out.txt"
+                ans_p = Path(tmp_dir) / "fuzz_ans.txt"
+                in_p.write_text(inp_text, encoding="utf-8")
+                out_p.write_text(mres.stdout, encoding="utf-8")
+                ans_p.write_text(std_out, encoding="utf-8")
+                chk_v, _ = await run_testlib_checker(
+                    checker_bin, str(in_p), str(out_p), str(ans_p), timeout=3
+                )
+                if chk_v not in ("AC", "FAIL"):
+                    killed_round = f_idx
+                    break
+                if chk_v == "FAIL":
+                    killed_round = -1
+                    break
+            elif not _outputs_match_tokens(mres.stdout, std_out):
+                killed_round = f_idx
+                break
+
+        if killed_round is not None and killed_round > 0:
+            row["fuzz_confirmed_non_equivalent"] = True
+            row["fuzz_killing_round"] = killed_round
+        elif killed_round is None and completed_rounds >= 20:
+            row["status"] = "equivalent_by_fuzz"
+            row["equivalent_reason"] = f"identical_on_{completed_rounds}_fuzz_cases"
+            fuzz_equiv.append(dict(row))
+
+    return fuzz_equiv, f"fuzzed_{len(fuzz_inputs)}_cases"
+
+
 async def run_mutation_testing(
     problem_dir: str,
     tests_dir: str,
@@ -1869,12 +2110,17 @@ async def run_mutation_testing(
     manifest: AutoCodeManifest,
     sol_source: Path,
     answer_ext: str = ".ans",
-    budget: int = 6,
+    budget: int = 16,
     verify_with_checker: bool = False,
     checker_bin: str | None = None,
     interactor_bin: str | None = None,
+    generator_bin: str | None = None,
+    std_bin: str | None = None,
+    validator_bin: str | None = None,
+    fuzz_equivalence_rounds: int = 200,
+    fuzz_max_sec_per_mutant: float = 4.0,
     timeout_sec: float = 3.0,
-    max_total_sec: float = 45.0,
+    max_total_sec: float = 60.0,
     backend: Literal["auto", "source", "mull"] = "auto",
     mull_runner_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -2154,7 +2400,10 @@ async def run_mutation_testing(
     judge_error_count = 0
     budget_exhausted = False
     survivors: list[dict[str, Any]] = []
+    survivor_bins: dict[str, Path] = {}
     details: list[dict[str, Any]] = []
+    fuzz_equivalent_mutants: list[dict[str, Any]] = []
+    fuzz_status = "not_run"
 
     with tempfile.TemporaryDirectory(
         prefix="autocode_mutation_", ignore_cleanup_errors=True
@@ -2316,8 +2565,49 @@ async def run_mutation_testing(
                 killed_count += 1
             else:
                 survivors.append(row)
+                survivor_bins[mut_id] = mut_bin
 
-    evaluated_count = compiled_count - judge_error_count
+        # Optional dynamic Fuzz Equivalence Filter for survivors when gen + std binaries are available
+        safe_gen = (
+            generator_bin
+            if generator_bin and not Path(generator_bin).is_symlink() and os.path.isfile(generator_bin)
+            else None
+        )
+        safe_std = (
+            std_bin
+            if std_bin and not Path(std_bin).is_symlink() and os.path.isfile(std_bin)
+            else None
+        )
+        safe_val = (
+            validator_bin
+            if validator_bin and not Path(validator_bin).is_symlink() and os.path.isfile(validator_bin)
+            else None
+        )
+        if (
+            survivors
+            and safe_gen is not None
+            and safe_std is not None
+            and not is_communication
+            and not is_interactive
+        ):
+            fuzz_equivalent_mutants, fuzz_status = await _run_fuzz_equivalence_filter(
+                survivors=survivors,
+                survivor_bins=survivor_bins,
+                tmp_dir=tmp_dir,
+                generator_bin=safe_gen,
+                std_bin=safe_std,
+                validator_bin=safe_val,
+                checker_bin=eff_checker,
+                rounds=fuzz_equivalence_rounds,
+                per_mutant_sec=fuzz_max_sec_per_mutant,
+                mem_mb=mem_mb,
+            )
+            if fuzz_equivalent_mutants:
+                eq_ids = {str(item["id"]) for item in fuzz_equivalent_mutants}
+                survivors = [s for s in survivors if str(s.get("id")) not in eq_ids]
+
+    fuzz_eq_count = len(fuzz_equivalent_mutants)
+    evaluated_count = compiled_count - judge_error_count - fuzz_eq_count
     survived_count = len(survivors)
     kill_rate: float | None = (
         round(killed_count / evaluated_count, 4) if evaluated_count > 0 else None
@@ -2327,8 +2617,11 @@ async def run_mutation_testing(
         "passed": survived_count == 0 and judge_error_count == 0,
         "backend": active_backend,
         "ast_backend": ast_backend,
-        "equivalent_filtered": equivalent_filtered,
+        "equivalent_filtered": equivalent_filtered + fuzz_eq_count,
         "equivalent_mutants": equivalent_mutants,
+        "fuzz_equivalence_filtered": fuzz_eq_count,
+        "fuzz_equivalent_mutants": fuzz_equivalent_mutants,
+        "fuzz_equivalence_status": fuzz_status,
         "total_mutants": len(mutants),
         "compiled_mutants": compiled_count,
         "killed_mutants": killed_count,

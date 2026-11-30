@@ -49,7 +49,9 @@ from .audit_constraints import (
     _MAX_INT_LITERAL_DIGITS as _MAX_INT_LITERAL_DIGITS,
 )
 from .audit_constraints import (
+    _audit_protocol_boundary_consistency,
     _AuditConstraintsMixin,
+    _extract_statement_declared_input_vars_and_unbounded,
 )
 from .audit_constraints import (
     _collect_constraint_entry_ints as _collect_constraint_entry_ints,
@@ -119,6 +121,7 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
         *,
         layout: Literal["auto", "autocode", "standard_cn", "polygon", "hydro"] = "auto",
         enable_mutation_testing: bool | None = None,
+        mutation_budget: int | None = None,
         strict: bool = False,
     ) -> ToolResult:
         problem_path = Path(problem_dir)
@@ -267,6 +270,22 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
             val_bounds_static = (
                 _extract_validator_bounds(val_path_static) if val_path_static is not None else None
             )
+            stmt_file_static = self._safe_file(problem_path, manifest.statement_path)
+            stmt_var_bounds_static: dict[str, dict[str, int]] | None = None
+            declared_vars_static: list[str] | None = None
+            if stmt_file_static is not None:
+                try:
+                    stmt_text_static = stmt_file_static.read_text(encoding="utf-8", errors="replace")
+                    stmt_var_info_static = _extract_statement_declared_input_vars_and_unbounded(
+                        stmt_text_static
+                    )
+                    stmt_var_bounds_static = stmt_var_info_static["statement_var_bounds"]
+                    declared_vars_static = (
+                        stmt_var_info_static["first_line_input_vars"]
+                        or stmt_var_info_static["declared_input_vars"]
+                    )
+                except OSError:
+                    pass
             static_quality = self._static_quality_signals(
                 problem_path,
                 standalone=standalone,
@@ -275,6 +294,8 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                 max_near_duplicate_ratio=max_duplicate_ratio,
                 manifest=manifest,
                 validator_bounds=val_bounds_static,
+                statement_var_bounds=stmt_var_bounds_static,
+                declared_input_vars=declared_vars_static,
             )
             if staged_tests_dir is not None:
                 stage_verifier = ProblemVerifyTestsTool()
@@ -285,6 +306,14 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     str(staged_tests_dir),
                     manifest=manifest,
                     validator_bounds=val_bounds_static,
+                    statement_var_bounds=stmt_var_bounds_static,
+                )
+                bc_res = stage_verifier._check_boundary_coverage(
+                    str(staged_tests_dir),
+                    manifest=manifest,
+                    validator_bounds=val_bounds_static,
+                    statement_var_bounds=stmt_var_bounds_static,
+                    declared_input_vars=declared_vars_static,
                 )
                 static_quality["duplicate_inputs"] = {
                     "executed": True,
@@ -296,7 +325,24 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     "passed": bool(scale_res.get("passed")),
                     "evidence": scale_res,
                 }
+                static_quality["boundary_coverage"] = {
+                    "executed": not bool(bc_res.get("skipped", False)),
+                    "passed": bool(bc_res.get("passed", True)),
+                    "evidence": bc_res,
+                }
             quality_signals.update(static_quality)
+            bc_sig = static_quality.get("boundary_coverage", {})
+            bc_ev = bc_sig.get("evidence", {}) if isinstance(bc_sig, dict) else {}
+            if bc_sig.get("executed") and not bc_sig.get("passed") and isinstance(bc_ev, dict):
+                bc_msgs = bc_ev.get("missing_messages") or bc_ev.get("missing_boundaries") or []
+                bc_reason = (
+                    "; ".join(str(m) for m in bc_msgs[:6] if m)
+                    or "stated variable min/max boundaries not covered by test inputs"
+                )
+                if strict and bc_ev.get("missing_min_bounds"):
+                    blocking.append({"gate": "boundary_coverage", "reason": bc_reason})
+                else:
+                    warnings.append({"gate": "boundary_coverage", "reason": bc_reason})
             duplicate_signal = static_quality.get("duplicate_inputs", {})
             duplicate_evidence = duplicate_signal.get("evidence", {}) if isinstance(duplicate_signal, dict) else {}
             if mode == "full":
@@ -369,6 +415,7 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     blocking=blocking,
                     warnings=warnings,
                     run_mutation=bool(mode == "full" and run_mut),
+                    mutation_budget=mutation_budget,
                     strict=strict,
                     staged_tests_dir=staged_tests_dir,
                     staged_answer_ext=staged_answer_ext,
@@ -388,6 +435,28 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     blocking=blocking,
                     next_actions=next_actions,
                 )
+                if manifest_uses_protocol_judge(manifest):
+                    m_judge_src = self._find_interactor_source(problem_path, standalone=False)
+                    if m_judge_src is None and manifest.protocol and manifest.protocol.communicator_file:
+                        m_judge_src = self._safe_file(problem_path, manifest.protocol.communicator_file)
+                    m_stmt_file = self._safe_file(problem_path, manifest.statement_path)
+                    if m_judge_src is not None and m_stmt_file is not None:
+                        m_pb = _audit_protocol_boundary_consistency(
+                            m_stmt_file.read_text(encoding="utf-8", errors="replace"),
+                            m_judge_src,
+                        )
+                        quality_signals["protocol_boundary_probe"] = {
+                            "executed": bool(m_pb.get("executed")),
+                            "passed": bool(m_pb.get("passed", True)),
+                            "evidence": m_pb,
+                        }
+                        for mm in m_pb.get("mismatches", []):
+                            blocking.append(
+                                {
+                                    "gate": "protocol_boundary_probe",
+                                    "reason": str(mm.get("reason") or "protocol boundary range mismatch"),
+                                }
+                            )
                 empirical_signal = await self._empirical_complexity_signal(problem_path, manifest)
                 quality_signals["empirical_complexity"] = empirical_signal
                 if empirical_signal.get("executed") and not empirical_signal.get("passed"):
@@ -425,6 +494,20 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     )
 
         statement_consistency = self._statement_consistency(problem_path, manifest, tests_manifest)
+        missing_lim = statement_consistency.get("missing_statement_limits")
+        if (
+            isinstance(missing_lim, list)
+            and missing_lim
+            and statement_consistency.get("limits_source") == "default_fallback"
+        ):
+            lim_reason = (
+                f"statement missing explicit {', '.join(str(x) for x in missing_lim)}; "
+                f"fell back to default {manifest.time_limit_ms}ms / {manifest.memory_limit_mb}MB"
+            )
+            warnings.append({"gate": "statement_limits_missing", "reason": lim_reason})
+            if strict and statement_consistency.get("is_structured_statement"):
+                blocking.append({"gate": "statement_limits_missing", "reason": lim_reason})
+
         if statement_consistency["needs_human_review"]:
             warnings.append(
                 {
@@ -435,7 +518,16 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                     ),
                 }
             )
-        if manifest.audit_gates.require_statement_consistency and not statement_consistency["passed"]:
+        strict_stmt_hard_defect = bool(
+            standalone
+            and strict
+            and not statement_consistency["passed"]
+            and (
+                statement_consistency.get("unbounded_input_vars")
+                or statement_consistency.get("sample_issues")
+            )
+        )
+        if (manifest.audit_gates.require_statement_consistency or strict_stmt_hard_defect) and not statement_consistency["passed"]:
             blocking.append(
                 {"gate": "statement_consistency", "reason": str(statement_consistency["message"])}
             )
@@ -601,14 +693,26 @@ class ProblemAuditTool(Tool, _AuditStandaloneMixin, _AuditConstraintsMixin):
                 if not (isinstance(tests_manifest, dict) and tests_manifest.get("answer_ext")):
                     if any(tests_dir_mut.glob("*.out")) and not any(tests_dir_mut.glob("*.ans")):
                         mut_ans_ext = ".out"
+                eff_mut_budget = (
+                    max(1, min(32, int(mutation_budget)))
+                    if mutation_budget is not None
+                    else manifest.audit_gates.mutation_budget
+                )
+                exe_ext_mut = get_exe_extension()
+                m_gen_bin = self._safe_file(problem_path, f"files/gen{exe_ext_mut}")
+                m_std_bin = self._safe_file(problem_path, f"solutions/sol{exe_ext_mut}")
+                m_val_bin = self._safe_file(problem_path, f"files/val{exe_ext_mut}")
                 mut_res = await run_mutation_testing(
                     str(problem_path),
                     str(tests_dir_mut),
                     manifest=manifest,
                     sol_source=sol_src_mut,
                     answer_ext=mut_ans_ext,
-                    budget=manifest.audit_gates.mutation_budget,
+                    budget=eff_mut_budget,
                     verify_with_checker=manifest_uses_testlib_checker(manifest),
+                    generator_bin=str(m_gen_bin) if m_gen_bin is not None else None,
+                    std_bin=str(m_std_bin) if m_std_bin is not None else None,
+                    validator_bin=str(m_val_bin) if m_val_bin is not None else None,
                 )
                 quality_signals["mutation_testing"] = {
                     "executed": bool(mut_res.get("executed")),

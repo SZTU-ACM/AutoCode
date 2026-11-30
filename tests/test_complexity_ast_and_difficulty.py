@@ -959,3 +959,41 @@ int main() {
     assert "bitmask" in bm_sigs or "bitmask_dp" in bm_sigs
     bm_est, _ = estimate_static_complexity(bitmask_code)
     assert "2^n" in bm_est
+
+
+def test_v420_extract_claimed_and_tutorial_complexity_context() -> None:
+    """Cover v4.2.0 #6: skip small-n brute clauses in comments and brute sections in tutorial.md."""
+    from autocode_mcp.tools.complexity import (
+        extract_claimed_complexity,
+        extract_tutorial_complexity,
+    )
+
+    piecewise_code = (
+        "// Complexity: O(nT) DP for n<=600; reflection + inclusion-exclusion + Mo for n>600\n"
+        "#include <iostream>\nint main(){return 0;}\n"
+    )
+    assert extract_claimed_complexity(piecewise_code) is None
+
+    piecewise_with_std = (
+        "// Complexity: O(n^2) for n<=500; O(n log n) overall\n"
+        "int main(){return 0;}\n"
+    )
+    assert extract_claimed_complexity(piecewise_with_std) == "O(n log n)"
+
+    tutorial_md = (
+        "# 题解\n\n"
+        "## 暴力做法\n"
+        "### 复杂度分析\n"
+        "直接暴搜状态的时间复杂度为 $O(2^n)$，会超时。\n\n"
+        "## 正解\n"
+        "经状态压缩优化，总时间复杂度为 $O(n^2)$。\n"
+    )
+    assert extract_tutorial_complexity(tutorial_md) == "O(n^2)"
+
+    brute_only_md = (
+        "# 题解\n\n"
+        "## 暴力做法\n"
+        "### 复杂度分析\n"
+        "时间复杂度为 $O(2^n)$。\n"
+    )
+    assert extract_tutorial_complexity(brute_only_md) is None

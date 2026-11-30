@@ -733,3 +733,160 @@ def test_v411_int64_uint64_scale_digits_column_alignment_and_seed_skip() -> None
     )
     assert "18" in decades and decades["18"] == 1
     assert not any(g.get("var") in {"k", "seed"} for g in gaps), gaps
+
+
+def test_v420_statement_samples_unbounded_vars_limits_and_multi_var_boundaries(tmp_path: Path) -> None:
+    """Cover v4.2.0 #1, #5, #7: sample blocks/unbounded vars/limits, boundary mins & pq denoise, semantic names."""
+    from autocode_mcp.tools.audit import ProblemAuditTool
+    from autocode_mcp.tools.test_verify import ProblemVerifyTestsTool
+    from autocode_mcp.tools.verify_static_checks import _check_log_decade_and_joint_regimes
+    from autocode_mcp.workflow.manifest import default_manifest
+
+    # #1a: Missing sample code blocks + unbounded variable k + missing time/memory limits
+    pkg = tmp_path / "cn_missing_samples"
+    for d in ("statement", "solution", "data/sample", "data/test"):
+        (pkg / d).mkdir(parents=True, exist_ok=True)
+    (pkg / "statement" / "zh-cn.md").write_text(
+        "# 缺样例与无界参数\n\n"
+        "### Input\n一行四个正整数 $n,k,p,q$，其中 $3\\le n\\le 2\\cdot 10^5$，$1\\le p,q\\le 2\\times 10^3$。\n\n"
+        "### Output\n输出一个整数。\n\n"
+        "## 提示\n- 第一个样例输出 0，第三个样例中 $n < k$。\n",
+        encoding="utf-8",
+    )
+    (pkg / "tutorial.md").write_text("# Editorial\n\n" + "Linear recurrence simulation. " * 6, encoding="utf-8")
+    (pkg / "solution" / "std.cpp").write_text(
+        "#include <iostream>\nint main(){int n,k,p,q; std::cin>>n>>k>>p>>q; std::cout<<0<<'\\n';}\n",
+        encoding="utf-8",
+    )
+    (pkg / "data" / "sample" / "sample1.in").write_text("3 1 1 1\n", encoding="utf-8")
+    (pkg / "data" / "sample" / "sample1.out").write_text("0\n", encoding="utf-8")
+    for idx, n_val in enumerate((100, 1000, 200000), start=1):
+        (pkg / "data" / "test" / f"case_{idx:02d}.in").write_text(f"{n_val} 5 10 20\n", encoding="utf-8")
+        (pkg / "data" / "test" / f"case_{idx:02d}.out").write_text("0\n", encoding="utf-8")
+
+    tool = ProblemAuditTool()
+    m = tool._infer_standalone_manifest(pkg, layout="standard_cn")
+    sc = tool._statement_consistency(pkg, m, {})
+    assert sc["passed"] is False
+    assert sc["has_samples"] is False
+    assert sc["unbounded_input_vars"] == ["k"]
+    assert sc["missing_statement_limits"] == ["time_limit", "memory_limit"]
+    assert sc["limits_source"] == "default_fallback"
+
+    # #1b: Union across subtasks + 3-chain inequality (`1 <= k <= n <= 5000`) + `## 样例 -> ### 输入 -> ## 输出`
+    stmt_union = (
+        "# 联合约束\n\n时间限制：1000 ms；内存限制：256 MiB。\n\n"
+        "## 输入格式\n第一行两个整数 $n, q$。\n\n"
+        "## 输出格式\n输出答案。\n\n"
+        "对于 $30\\%$ 的数据，$n, q \\le 10^3$。\n"
+        "对于 $100\\%$ 的数据，$1 \\le k \\le n \\le 5000$，$1 \\le q \\le 2 \\times 10^5$。\n\n"
+        "## 样例\n### 输入\n```text\n1 2\n```\n## 输出\n```text\n0\n```\n"
+    )
+    pkg2 = tmp_path / "union_stmt"
+    (pkg2 / "statement").mkdir(parents=True)
+    (pkg2 / "statement" / "zh-cn.md").write_text(stmt_union, encoding="utf-8")
+    (pkg2 / "tutorial.md").write_text("# Editorial\n\n" + "Detailed optimal analysis. " * 6, encoding="utf-8")
+    m2 = tool._infer_standalone_manifest(pkg2, layout="standard_cn")
+    sc2 = tool._statement_consistency(pkg2, m2, {})
+    assert sc2["passed"] is True, sc2
+    assert sc2["sample_block_count"] == 2
+    assert sc2["statement_var_bounds"]["n"] == {"min": 1, "max": 5000}
+    assert sc2["statement_var_bounds"]["k"] == {"min": 1, "max": 5000}
+    assert sc2["statement_var_bounds"]["q"] == {"min": 1, "max": 200000}
+    assert sc2["missing_statement_limits"] == []
+
+    # #5: Direct multi-variable min/max boundary coverage + small constant param p,q de-noising
+    verifier = ProblemVerifyTestsTool()
+    bc = verifier._check_boundary_coverage(
+        str(pkg / "data" / "test"),
+        default_manifest("bc"),
+        statement_var_bounds=sc["statement_var_bounds"],
+        declared_input_vars=sc["first_line_input_vars"],
+    )
+    assert bc["passed"] is False
+    assert any("variable n stated min=3, actual min in tests=100" in msg for msg in bc["missing_messages"])
+    assert any("variable p stated min=1, actual min in tests=10" in msg for msg in bc["missing_messages"])
+
+    rows_pq = [[3 + i * 20000, 1, 2000, 2000] for i in range(10)]
+    vb_pq = [
+        {"var": "n", "min": 3, "max": 200000, "source": "read_scalar"},
+        {"var": "k", "min": 1, "max": 10, "source": "read_scalar"},
+        {"var": "p", "min": 1, "max": 2000, "source": "read_scalar"},
+        {"var": "q", "min": 1, "max": 2000, "source": "read_scalar"},
+    ]
+    _, pq_gaps = _check_log_decade_and_joint_regimes(
+        parsed_effective_scales=[int(r[0]) for r in rows_pq if r[0] is not None],
+        header_rows=rows_pq,
+        expected_max=200000,
+        total_files=len(rows_pq),
+        validator_bounds=vb_pq,
+    )
+    assert not any(g.get("var") in {"p", "q"} for g in pq_gaps), pq_gaps
+
+    # #7: Paired semantic & leading-digit filenames pass in standalone (`allow_prefixed_names=True`)
+    sem_dir = tmp_path / "semantic_tests"
+    sem_dir.mkdir()
+    for name in ("deep_chain", "alternating", "01_carpet_full"):
+        (sem_dir / f"{name}.in").write_text("1\n", encoding="utf-8")
+        (sem_dir / f"{name}.out").write_text("1\n", encoding="utf-8")
+    fc_standalone = verifier._check_file_count(str(sem_dir), ".out", allow_prefixed_names=True)
+    assert fc_standalone["passed"] is True
+    fc_managed = verifier._check_file_count(str(sem_dir), ".out", allow_prefixed_names=False)
+    assert fc_managed["passed"] is False
+
+    # Missing answer pair still fails even in standalone mode
+    (sem_dir / "unpaired.in").write_text("2\n", encoding="utf-8")
+    fc_unpaired = verifier._check_file_count(str(sem_dir), ".out", allow_prefixed_names=True)
+    assert fc_unpaired["passed"] is False
+    assert fc_unpaired["missing_ans"] == ["unpaired.in"]
+
+    # Review regressions: comma-separated symbolic bounds `1 <= u, v <= n`, `[0, 2^{32})` + T/t non-collision,
+    # descending >= chains + strict `<`, bold `**Sample Input**` headers, and leading-digit duplicate stems `01_a.in`/`01_b.in`.
+    from autocode_mcp.tools.audit_constraints import (
+        _audit_protocol_boundary_consistency,
+        _extract_statement_var_bounds,
+    )
+
+    sym_stmt = (
+        "# Sym Graph\n\n时间限制：1000 ms；内存限制：256 MiB。\n\n"
+        "## Input\n第一行整数 $n, m$。接下来每行两个整数 $u, v$。\n"
+        "$10^5 \\ge n > 0$，$0 \\le m \\le 2 \\times 10^5$，$1 \\le u, v \\le n$。\n\n"
+        "## Output\n输出一个整数。\n\n"
+        "**Sample Input 1**\n```text\n2 1\n1 2\n```\n**Sample Output 1**\n```text\n1\n```\n"
+    )
+    sym_pkg = tmp_path / "sym_graph"
+    (sym_pkg / "statement").mkdir(parents=True)
+    (sym_pkg / "statement" / "zh-cn.md").write_text(sym_stmt, encoding="utf-8")
+    (sym_pkg / "tutorial.md").write_text("# Editorial\n\n" + "Graph BFS proof and analysis. " * 6, encoding="utf-8")
+    m_sym = tool._infer_standalone_manifest(sym_pkg, layout="standard_cn")
+    sc_sym = tool._statement_consistency(sym_pkg, m_sym, {})
+    assert sc_sym["unbounded_input_vars"] == []
+    assert sc_sym["sample_block_count"] == 2
+    assert sc_sym["passed"] is True
+    assert _extract_statement_var_bounds("0 < k <= n <= 100") == {
+        "k": {"min": 1, "max": 100},
+        "n": {"min": 1, "max": 100},
+    }
+    assert sc_sym["statement_var_bounds"]["n"] == {"min": 1, "max": 100000}
+
+    proto_stmt = (
+        "# Proto\n## Input\n第一行整数 $T$（$1 \\le T \\le 10^5$）。\n"
+        "询问 `? x`，取值范围 `[0, 2^{32})`。\n## Output\n输出答案。\n"
+    )
+    judge_c = tmp_path / "judge_c.cpp"
+    judge_c.write_text(
+        "int main(){\n"
+        "  int t = ouf.readInt(1, 3, \"t\");\n"
+        "  if (x < 0 || x > 4294967295LL) return 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    pb_ok = _audit_protocol_boundary_consistency(proto_stmt, judge_c)
+    assert pb_ok["passed"] is True, pb_ok
+
+    lead_dir = tmp_path / "lead_dups"
+    lead_dir.mkdir()
+    for stem in ("01_a", "01_b"):
+        (lead_dir / f"{stem}.in").write_text("1\n", encoding="utf-8")
+        (lead_dir / f"{stem}.out").write_text("1\n", encoding="utf-8")
+    assert verifier._check_file_count(str(lead_dir), ".out", allow_prefixed_names=True)["passed"] is True

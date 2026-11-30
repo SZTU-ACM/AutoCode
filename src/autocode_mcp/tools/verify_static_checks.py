@@ -19,7 +19,7 @@ _MIN_STRUCTURAL_DIVERGENCE = 0.15
 _MAX_PARSE_INT_DIGITS = 300
 _MAX_SCALE_INT_DIGITS = 20
 _NON_SCALE_PARAM_NAMES = frozenset(
-    {"seed", "rng_seed", "rand_seed", "random_seed", "salt", "hash_seed"}
+    {"seed", "rng_seed", "rand_seed", "random_seed", "salt", "hash_seed", "mod", "modulo", "base"}
 )
 _NUMERIC_TOKEN_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _INT_TOKEN_RE = re.compile(r"^[+-]?\d+$")
@@ -408,6 +408,7 @@ def _check_log_decade_and_joint_regimes(
     expected_max: int | None,
     total_files: int,
     validator_bounds: list[dict[str, Any]] | None = None,
+    statement_var_bounds: dict[str, dict[str, int]] | None = None,
     manifest: AutoCodeManifest | None = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
     """Check log10-decade continuity and 2D joint parameter regimes across a test suite."""
@@ -493,6 +494,21 @@ def _check_log_decade_and_joint_regimes(
                 else ""
             )
             if bound_var_name in _NON_SCALE_PARAM_NAMES or bound_var_name.endswith("_seed"):
+                continue
+            val_max_num = val_meta.get("max") if val_meta else None
+            if (
+                not isinstance(val_max_num, int) or isinstance(val_max_num, bool)
+            ) and bound_var_name and statement_var_bounds:
+                sb_entry = statement_var_bounds.get(bound_var_name)
+                if isinstance(sb_entry, dict):
+                    val_max_num = sb_entry.get("max")
+            col_cap = (
+                int(val_max_num)
+                if isinstance(val_max_num, int) and not isinstance(val_max_num, bool)
+                else p2_max
+            )
+            # Small recurrence coefficients / constant caps (e.g. p, q <= 2000 when n >= 100000) are not scale axes
+            if col_cap <= 5000 and n_max_ref >= 50 * max(1, col_cap):
                 continue
             val_max_expr = (
                 str(val_meta.get("max_expr")).strip()
@@ -599,6 +615,7 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
         non_numeric: list[str] = []
         numeric_indices: list[int] = []
         prefixes_seen: set[str] = set()
+        leading_digit_semantic = 0
         for f in in_files:
             stem = Path(f).stem
             if stem.isdigit():
@@ -606,9 +623,14 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
                 prefixes_seen.add("")
             elif allow_prefixed_names:
                 m_pref = _re.fullmatch(r"([A-Za-z0-9_-]*?[-_]|[A-Za-z_][A-Za-z0-9_-]*?)(\d+)", stem)
+                m_lead = _re.fullmatch(r"(\d+)[-_][A-Za-z0-9_-]+", stem)
                 if m_pref:
                     prefixes_seen.add(m_pref.group(1))
                     numeric_indices.append(int(m_pref.group(2)))
+                elif m_lead:
+                    leading_digit_semantic += 1
+                    prefixes_seen.add("leading:")
+                    numeric_indices.append(int(m_lead.group(1)))
                 else:
                     non_numeric.append(f)
             else:
@@ -616,7 +638,7 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
 
         numeric_indices.sort()
         numeric_index_set = set(numeric_indices)
-        # In standalone prefixed layouts (e.g. test1..testN, sample1..sample2), only check contiguity when a single prefix is used.
+        # In standalone prefixed layouts (e.g. test1..testN, 01_sample..15_exact), check contiguity when single prefix.
         check_contiguous = (not allow_prefixed_names) or len(prefixes_seen) <= 1
         expected_indices = (
             list(range(1, max(numeric_indices) + 1)) if (numeric_indices and check_contiguous) else []
@@ -626,18 +648,38 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
         ]
         duplicate_indices = (
             sorted(idx for idx in numeric_index_set if numeric_indices.count(idx) > 1)
-            if check_contiguous
+            if check_contiguous and not (allow_prefixed_names and leading_digit_semantic > 0)
             else []
         )
 
-        passed = (
-            bool(in_files)
-            and (is_interactive or not missing_ans)
-            and not orphan_ans
-            and not non_numeric
-            and not missing_indices
-            and not duplicate_indices
-        )
+        paired_ok = bool(in_files) and (is_interactive or not missing_ans) and not orphan_ans
+        naming_notes: list[str] = []
+        if non_numeric:
+            naming_notes.append(f"semantic/non-numeric test filenames: {non_numeric[:5]}")
+        if missing_indices:
+            naming_notes.append(f"non-contiguous numeric indices missing: {missing_indices[:10]}")
+
+        if allow_prefixed_names:
+            # In standalone external packages (e.g. semantic names `deep_chain.in` or `01_carpet_full.in`),
+            # semantic naming and non-contiguous numbering are non-blocking as long as every input pairs cleanly.
+            naming_style = (
+                "semantic"
+                if non_numeric and not numeric_indices
+                else "leading_digit_semantic"
+                if leading_digit_semantic > 0 and not non_numeric
+                else "prefixed_numeric"
+                if prefixes_seen - {""}
+                else "numeric_contiguous"
+            )
+            passed = paired_ok and not duplicate_indices
+        else:
+            naming_style = "numeric_contiguous" if not (non_numeric or missing_indices) else "irregular"
+            passed = (
+                paired_ok
+                and not non_numeric
+                and not missing_indices
+                and not duplicate_indices
+            )
         return {
             "passed": passed,
             "total": len(in_files),
@@ -646,6 +688,8 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
             "missing_indices": missing_indices,
             "duplicate_indices": duplicate_indices,
             "non_numeric": non_numeric,
+            "naming_style": naming_style,
+            "naming_notes": naming_notes,
             "interactive_answers_optional": is_interactive,
         }
 
@@ -933,6 +977,7 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
         manifest: AutoCodeManifest | None = None,
         *,
         validator_bounds: list[dict[str, Any]] | None = None,
+        statement_var_bounds: dict[str, dict[str, int]] | None = None,
     ) -> dict:
         if manifest is None:
             manifest = self._load_optional_problem_manifest(tests_dir)
@@ -992,6 +1037,16 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
                 byte_buckets["32KB+"] += 1
 
         expected_min, expected_max = _extract_manifest_primary_bounds(manifest)
+        if expected_max is None and statement_var_bounds:
+            for cand_primary in ("n", "t", "m", "k"):
+                sb = statement_var_bounds.get(cand_primary)
+                if isinstance(sb, dict):
+                    if expected_min is None and isinstance(sb.get("min"), int):
+                        expected_min = sb["min"]
+                    if expected_max is None and isinstance(sb.get("max"), int):
+                        expected_max = sb["max"]
+                    if expected_max is not None:
+                        break
         narrow_constraint_exempt = False
         if expected_max is not None:
             if expected_max <= 10:
@@ -1012,6 +1067,7 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
             expected_max=expected_max,
             total_files=len(in_files),
             validator_bounds=validator_bounds,
+            statement_var_bounds=statement_var_bounds,
             manifest=manifest,
         )
         require_continuity = bool(
@@ -1095,22 +1151,31 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
         }
 
     def _check_boundary_coverage(
-        self, tests_dir: str, manifest: AutoCodeManifest | None
+        self,
+        tests_dir: str,
+        manifest: AutoCodeManifest | None,
+        *,
+        validator_bounds: list[dict[str, Any]] | None = None,
+        statement_var_bounds: dict[str, dict[str, int]] | None = None,
+        declared_input_vars: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Verify that formal test inputs cover declared min/max primary scale boundaries."""
-        if manifest is None or not manifest.constraints:
-            return {
-                "passed": True,
-                "skipped": True,
-                "message": "no numeric constraints declared in manifest",
-            }
+        """Verify that test inputs cover declared min/max boundaries across leading header variables."""
         expected_min, expected_max = _extract_manifest_primary_bounds(manifest)
-
-        if expected_min is None and expected_max is None:
+        stmt_map = {
+            k.strip().lower(): v
+            for k, v in (statement_var_bounds or {}).items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+        has_any_bounds = (
+            (expected_min is not None or expected_max is not None)
+            or bool(validator_bounds)
+            or bool(stmt_map)
+        )
+        if not has_any_bounds:
             return {
                 "passed": True,
                 "skipped": True,
-                "message": "no n_min/n_max primary bounds declared in manifest.constraints",
+                "message": "no numeric constraints declared in manifest, validator, or statement",
             }
 
         tests_path = Path(tests_dir)
@@ -1118,18 +1183,24 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
             p for p in tests_path.iterdir() if p.is_file() and not p.is_symlink() and p.suffix == ".in"
         )
         observed_vals: list[int] = []
+        header_rows: list[list[int | None]] = []
         for p in in_files:
             resolved = safe_resolve_under_root(tests_dir, p.name)
             if resolved is None:
                 continue
             try:
-                data = Path(resolved).read_text(encoding="utf-8", errors="replace")
+                with open(resolved, "rb") as fp:
+                    data = fp.read(65536).decode("utf-8", errors="replace")
             except OSError:
                 continue
             scale = _extract_effective_scale(data, manifest)
             if scale is not None:
                 observed_vals.append(scale)
-        if not observed_vals:
+            row = _extract_header_int_row(data, manifest)
+            if row:
+                header_rows.append(row)
+
+        if not observed_vals and not header_rows:
             return {
                 "passed": False,
                 "expected_min": expected_min,
@@ -1137,22 +1208,178 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
                 "observed_min": None,
                 "observed_max": None,
                 "missing_boundaries": ["no_integer_inputs_found"],
+                "missing_min_bounds": [],
+                "missing_max_bounds": [],
+                "per_var_boundaries": [],
+                "missing_messages": ["no_integer_inputs_found"],
             }
 
-        obs_min = min(observed_vals)
-        obs_max = max(observed_vals)
+        # Build aligned column expectations across (manifest.constraints, validator_bounds, statement_var_bounds)
+        max_cols = max((len(r) for r in header_rows), default=0)
+        col_specs: list[tuple[int, str, int | None, int | None]] = []
+        scalar_bounds = [
+            b for b in (validator_bounds or []) if isinstance(b, dict) and b.get("source") == "read_scalar"
+        ]
+        if scalar_bounds and isinstance(scalar_bounds[0].get("var"), str):
+            first_v = str(scalar_bounds[0]["var"]).strip().lower()
+            is_mt = bool(manifest is not None and getattr(manifest, "multi_test", False))
+            if (is_mt and len(scalar_bounds) > max_cols) or (
+                first_v in {"t", "tc", "tt", "test", "tests", "cases", "q_cases", "test_cases"}
+                and (is_mt or len(scalar_bounds) > max_cols)
+            ):
+                scalar_bounds = scalar_bounds[1:]
+
+        manifest_bounds_by_var: dict[str, tuple[int | None, int | None]] = {}
+        if manifest is not None and manifest.constraints:
+            for mk, mv in manifest.constraints.items():
+                if not isinstance(mk, str) or not mk.strip():
+                    continue
+                lo_m, hi_m = _parse_int_bound_pair(mv)
+                if isinstance(mv, int) and not isinstance(mv, bool):
+                    if mk.lower().endswith("_min"):
+                        base_k = mk[:-4].lower()
+                        prev = manifest_bounds_by_var.get(base_k, (None, None))
+                        manifest_bounds_by_var[base_k] = (mv, prev[1])
+                    elif mk.lower().endswith("_max"):
+                        base_k = mk[:-4].lower()
+                        prev = manifest_bounds_by_var.get(base_k, (None, None))
+                        manifest_bounds_by_var[base_k] = (prev[0], mv)
+                    continue
+                if lo_m is not None or hi_m is not None:
+                    manifest_bounds_by_var[mk.strip().lower()] = (lo_m, hi_m)
+
+        ordered_names: list[tuple[int, str, dict[str, Any] | None]] = []
+        if scalar_bounds:
+            for c_idx, b_item in enumerate(scalar_bounds[:max_cols]):
+                v_name = str(b_item.get("var") or f"col_{c_idx}").strip()
+                ordered_names.append((c_idx, v_name, b_item))
+        elif declared_input_vars:
+            decl = list(declared_input_vars)
+            if (
+                len(decl) > 1
+                and decl[0].strip().lower() in {"t", "tc", "test_cases"}
+                and max_cols >= 2
+                and len(decl) > max_cols
+            ):
+                decl = decl[1:]
+            for c_idx, v_name in enumerate(decl[:max_cols]):
+                ordered_names.append((c_idx, v_name, None))
+        elif max_cols > 0:
+            # Fallback to col 0 as primary ("n") if bounds exist
+            ordered_names.append((0, "n", None))
+
+        for c_idx, raw_name, v_meta in ordered_names:
+            low_name = raw_name.strip().lower()
+            if low_name in _NON_SCALE_PARAM_NAMES or low_name.endswith("_seed"):
+                continue
+            exp_lo: int | None = None
+            exp_hi: int | None = None
+            if c_idx == 0 and (expected_min is not None or expected_max is not None):
+                exp_lo, exp_hi = expected_min, expected_max
+            m_pair = manifest_bounds_by_var.get(low_name)
+            if m_pair is not None:
+                if exp_lo is None and m_pair[0] is not None:
+                    exp_lo = m_pair[0]
+                if exp_hi is None and m_pair[1] is not None:
+                    exp_hi = m_pair[1]
+            if v_meta is not None:
+                v_lo = v_meta.get("min")
+                v_hi = v_meta.get("max")
+                if exp_lo is None and isinstance(v_lo, int) and not isinstance(v_lo, bool):
+                    exp_lo = v_lo
+                if exp_hi is None and isinstance(v_hi, int) and not isinstance(v_hi, bool):
+                    exp_hi = v_hi
+            sb = stmt_map.get(low_name)
+            if sb is not None:
+                if exp_lo is None and isinstance(sb.get("min"), int) and not isinstance(sb.get("min"), bool):
+                    exp_lo = sb["min"]
+                if exp_hi is None and isinstance(sb.get("max"), int) and not isinstance(sb.get("max"), bool):
+                    exp_hi = sb["max"]
+            if exp_lo is not None or exp_hi is not None:
+                col_specs.append((c_idx, raw_name, exp_lo, exp_hi))
+
+        per_var_boundaries: list[dict[str, Any]] = []
+        missing_min_bounds: list[dict[str, Any]] = []
+        missing_max_bounds: list[dict[str, Any]] = []
+        missing_messages: list[str] = []
+
+        for c_idx, var_name, exp_lo, exp_hi in col_specs:
+            col_vals = [
+                v
+                for r in header_rows
+                if len(r) > c_idx and (v := r[c_idx]) is not None
+            ]
+            if not col_vals:
+                continue
+            c_obs_min = min(col_vals)
+            c_obs_max = max(col_vals)
+            c_min_ok = exp_lo is None or (exp_lo in col_vals) or (c_obs_min <= exp_lo)
+            # Small bounds require exact max hit; large bounds retain 95% ceiling tolerance
+            c_max_ok = exp_hi is None or (
+                exp_hi in col_vals
+                or (exp_hi > 100 and c_obs_max >= int(exp_hi * 0.95))
+            )
+            per_var_boundaries.append(
+                {
+                    "var": var_name,
+                    "col_index": c_idx,
+                    "expected_min": exp_lo,
+                    "expected_max": exp_hi,
+                    "observed_min": c_obs_min,
+                    "observed_max": c_obs_max,
+                    "min_covered": c_min_ok,
+                    "max_covered": c_max_ok,
+                }
+            )
+            if not c_min_ok and exp_lo is not None:
+                msg = f"variable {var_name} stated min={exp_lo}, actual min in tests={c_obs_min}"
+                missing_messages.append(msg)
+                missing_min_bounds.append(
+                    {
+                        "var": var_name,
+                        "col_index": c_idx,
+                        "expected_min": exp_lo,
+                        "observed_min": c_obs_min,
+                        "message": msg,
+                    }
+                )
+            if not c_max_ok and exp_hi is not None:
+                msg = f"variable {var_name} stated max={exp_hi}, actual max in tests={c_obs_max}"
+                missing_messages.append(msg)
+                missing_max_bounds.append(
+                    {
+                        "var": var_name,
+                        "col_index": c_idx,
+                        "expected_max": exp_hi,
+                        "observed_max": c_obs_max,
+                        "message": msg,
+                    }
+                )
+
+        if expected_min is None and col_specs and col_specs[0][0] == 0 and col_specs[0][2] is not None:
+            expected_min = col_specs[0][2]
+        if expected_max is None and col_specs and col_specs[0][0] == 0 and col_specs[0][3] is not None:
+            expected_max = col_specs[0][3]
+
+        obs_min = min(observed_vals) if observed_vals else None
+        obs_max = max(observed_vals) if observed_vals else None
         missing_boundaries: list[str] = []
         min_covered = expected_min is None or (expected_min in observed_vals)
         max_covered = expected_max is None or (
             expected_max in observed_vals
-            or (expected_max > 0 and obs_max >= int(expected_max * 0.95))
+            or (expected_max > 0 and obs_max is not None and obs_max >= int(expected_max * 0.95))
         )
-        if not min_covered:
+        if not min_covered and obs_min is not None:
             missing_boundaries.append(f"min({expected_min}) not hit (observed min={obs_min})")
-        if not max_covered:
+        if not max_covered and obs_max is not None:
             missing_boundaries.append(f"max({expected_max}) not hit (observed max={obs_max})")
+        for mm in missing_messages:
+            if mm not in missing_boundaries:
+                missing_boundaries.append(mm)
+
+        all_passed = not missing_boundaries and not missing_min_bounds and not missing_max_bounds
         return {
-            "passed": not missing_boundaries,
+            "passed": all_passed,
             "total": len(in_files),
             "expected_min": expected_min,
             "expected_max": expected_max,
@@ -1161,4 +1388,8 @@ class _VerifyStaticChecksMixin(_VerifyHelpersMixin):
             "min_covered": min_covered,
             "max_covered": max_covered,
             "missing_boundaries": missing_boundaries,
+            "per_var_boundaries": per_var_boundaries,
+            "missing_min_bounds": missing_min_bounds,
+            "missing_max_bounds": missing_max_bounds,
+            "missing_messages": missing_messages,
         }

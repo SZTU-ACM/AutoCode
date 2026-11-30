@@ -35,6 +35,7 @@ class ProblemAuditInput(BaseModel):
     standalone: bool = False
     layout: Literal["auto", "autocode", "standard_cn", "polygon", "hydro"] = "auto"
     enable_mutation_testing: bool | None = None
+    mutation_budget: int | None = Field(default=None, ge=1, le=32)
     strict: bool = False
 
 

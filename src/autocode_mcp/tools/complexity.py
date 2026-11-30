@@ -2082,38 +2082,130 @@ def recommend_time_limit_ms(
     return COMPLEXITY_TO_TIME_LIMIT.get(complexity, 1000)
 
 
+_SMALL_N_OR_BRUTE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:for|when|if)\s+n\s*(?:<=|\\leq?|＜)\s*\d+"
+    r"|n\s*(?:<=|\\leq?|＜)\s*\d+"
+    r"|暴力|朴素|超时|退化|错误|爆搜|枚举|部分分"
+    r"|\b(?:brute(?:\s*-?\s*force)?|naive|suboptimal|fallback|small[\s_-]*n|partial|tle|wrong)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_small_or_brute_clauses(line: str) -> str:
+    """Keep only clauses not scoped to small-n brute/suboptimal branches."""
+    parts = [p.strip() for p in re.split(r"[;；]", line) if p.strip()]
+    if not parts:
+        return line
+    kept = [p for p in parts if not _SMALL_N_OR_BRUTE_CLAUSE_RE.search(p)]
+    return "; ".join(kept)
+
+
 def extract_claimed_complexity(code: str) -> str | None:
     comment_blocks = re.findall(r"//[^\n]*|/\*.*?\*/", code, re.DOTALL)
     o_pat = r"\b(O\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\))"
     # 1. Explicit time complexity label takes highest priority
     for blk in comment_blocks:
         for line in blk.splitlines():
+            clean_line = _strip_small_or_brute_clauses(line)
+            if not clean_line:
+                continue
             m = re.search(
                 r"(?:time\s*complexity|时间复杂度)[^\n]*?" + o_pat,
-                line,
+                clean_line,
                 re.IGNORECASE,
             )
             if m:
                 return m.group(1)
-    # 2. Generic complexity label, excluding explicit space complexity lines
+    # 2. Generic complexity label, excluding explicit space complexity lines & small-n brute clauses
     for blk in comment_blocks:
         for line in blk.splitlines():
             if re.search(r"space\s*complexity|空间复杂度", line, re.IGNORECASE):
                 continue
+            clean_line = _strip_small_or_brute_clauses(line)
+            if not clean_line:
+                continue
             m = re.search(
                 r"(?:complexity|复杂度)[^\n]*?" + o_pat,
-                line,
+                clean_line,
                 re.IGNORECASE,
             )
             if m:
                 return m.group(1)
-    # 3. Fallback: first O(...) outside explicit space-complexity lines
-    for line in code.splitlines():
-        if re.search(r"space\s*complexity|空间复杂度", line, re.IGNORECASE):
+    # 3. Fallback: first O(...) inside comments (avoid matching unrelated string literals / code)
+    for blk in comment_blocks:
+        for line in blk.splitlines():
+            if re.search(r"space\s*complexity|空间复杂度", line, re.IGNORECASE):
+                continue
+            clean_line = _strip_small_or_brute_clauses(line)
+            if not clean_line:
+                continue
+            m = re.search(o_pat, clean_line)
+            if m:
+                return m.group(1)
+    return None
+
+
+def extract_tutorial_complexity(tutorial_text: str) -> str | None:
+    """Extract standard solution complexity from tutorial text while ignoring brute/subtask sections."""
+    if not tutorial_text or not tutorial_text.strip():
+        return None
+    o_pat = r"\b(O\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\))"
+    # Strip inline $ signs around LaTeX math for cleaner O(...) matching
+    cleaned_text = tutorial_text.replace("$", "")
+    priority_hits: list[str] = []
+    fallback_hits: list[str] = []
+    in_brute_section = False
+    brute_heading_level: int | None = None
+    for raw_line in cleaned_text.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        m = re.search(o_pat, line)
-        if m:
-            return m.group(1)
+        m_hdr = re.match(r"^(#{1,6})\s+(.+)$", line)
+        if m_hdr:
+            hdr_lvl = len(m_hdr.group(1))
+            if _SMALL_N_OR_BRUTE_CLAUSE_RE.search(line) or re.search(
+                r"做法\s*[1一]|Subtask\s*\d+", line, re.IGNORECASE
+            ):
+                in_brute_section = True
+                brute_heading_level = hdr_lvl
+            elif re.search(
+                r"正解|标程|满分|总.*复杂度|Overall|Final|Intended", line, re.IGNORECASE
+            ):
+                in_brute_section = False
+                brute_heading_level = None
+            elif not in_brute_section or (
+                brute_heading_level is not None and hdr_lvl <= brute_heading_level
+            ):
+                in_brute_section = False
+                brute_heading_level = None
+        if in_brute_section:
+            continue
+        if re.search(r"space\s*complexity|空间复杂度|额外空间", line, re.IGNORECASE) and not re.search(
+            r"time\s*complexity|时间复杂度", line, re.IGNORECASE
+        ):
+            continue
+        clean_line = _strip_small_or_brute_clauses(line)
+        if not clean_line:
+            continue
+        m_prio = re.search(
+            r"(?:总(?:时间)?复杂度|最终(?:时间)?复杂度|标程(?:时间)?复杂度|正解(?:时间)?复杂度|"
+            r"时间复杂度|overall\s+time\s+complexity|total\s+time\s+complexity|time\s+complexity|"
+            r"复杂度为|complexity\s*[:：])[^\n]*?" + o_pat,
+            clean_line,
+            re.IGNORECASE,
+        )
+        if m_prio:
+            priority_hits.append(m_prio.group(1))
+            continue
+        m_any = re.search(o_pat, clean_line)
+        if m_any and not _SMALL_N_OR_BRUTE_CLAUSE_RE.search(line):
+            fallback_hits.append(m_any.group(1))
+    if priority_hits:
+        return priority_hits[-1]
+    if fallback_hits:
+        return fallback_hits[-1]
     return None
 
 

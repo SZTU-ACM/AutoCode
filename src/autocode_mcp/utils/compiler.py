@@ -1632,6 +1632,7 @@ async def run_binary_with_args(
     *,
     env: dict[str, str] | None = None,
     disable_as_limit: bool = False,
+    cwd: str | None = None,
 ) -> RunResult:
     """运行二进制文件并传递命令行参数。"""
     if not os.path.exists(binary_path):
@@ -1649,6 +1650,7 @@ async def run_binary_with_args(
         process_start_hook,
         env=env,
         disable_as_limit=disable_as_limit,
+        cwd=cwd,
     )
 
 

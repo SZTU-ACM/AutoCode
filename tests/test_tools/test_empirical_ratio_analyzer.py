@@ -480,3 +480,46 @@ def test_empirical_analyzer_review_regressions() -> None:
 
     with pytest.raises(ValidationError):
         EmpiricalComplexityConfig(scale_points=[10, 10])
+
+
+def test_v420_fast_constant_and_below_claimed_empirical_non_blocking() -> None:
+    """Cover v4.2.0 #6: <150ms constant/sieve dominated and strictly-below-claimed/piecewise do not block."""
+    # 1. Linux perf instruction_count: <150ms fixed sieve dominating O(n^2) claim at small n (alpha=0.08)
+    fast_inst_samples = [
+        {"n": 100, "cpu_time_ms": 2.5, "instruction_count": 5_000_000, "status": "ok"},
+        {"n": 400, "cpu_time_ms": 4.0, "instruction_count": 5_200_000, "status": "ok"},
+        {"n": 1000, "cpu_time_ms": 6.5, "instruction_count": 5_800_000, "status": "ok"},
+        {"n": 2000, "cpu_time_ms": 8.9, "instruction_count": 6_400_000, "status": "ok"},
+    ]
+    res_fast = EmpiricalRatioAnalyzer.verify_complexity("O(n^2)", fast_inst_samples, time_limit_ms=2000.0)
+    assert res_fast["passed"] is True
+    assert res_fast["verdict"] == "verified_fast_constant_dominated"
+
+    # 2. Piecewise negative slope (`alpha = -0.11`) when small-n DP is slower than large-n math branch
+    piecewise_samples = [
+        {"n": 500, "cpu_time_ms": 50.0, "instruction_count": 80_000_000, "status": "ok"},
+        {"n": 10000, "cpu_time_ms": 2.5, "instruction_count": 4_000_000, "status": "ok"},
+        {"n": 1000000, "cpu_time_ms": 2.0, "instruction_count": 3_500_000, "status": "ok"},
+    ]
+    res_pw = EmpiricalRatioAnalyzer.verify_complexity("O(n log n)", piecewise_samples, time_limit_ms=2000.0)
+    assert res_pw["passed"] is True
+
+    # 3. Exponential claim O(2^n) with sub-1.55 empirical base=0.99 must NOT block when headroom < 50%
+    exp_below_samples = [
+        {"n": 12, "cpu_time_ms": 180.0, "instruction_count": 300_000_000, "status": "ok"},
+        {"n": 16, "cpu_time_ms": 175.0, "instruction_count": 295_000_000, "status": "ok"},
+        {"n": 20, "cpu_time_ms": 172.0, "instruction_count": 290_000_000, "status": "ok"},
+    ]
+    res_exp_below = EmpiricalRatioAnalyzer.verify_complexity("O(2^n)", exp_below_samples, time_limit_ms=3000.0)
+    assert res_exp_below["passed"] is True
+    assert res_exp_below["verdict"] == "verified_below_claimed_upper_bound"
+
+    # 4. Quadratic O(n^2) pretending to be O(n) still FAILS even at <150ms because it exceeds upper bound!
+    fast_quad_cheat = [
+        {"n": 100, "cpu_time_ms": 0.2, "instruction_count": 100_000, "status": "ok"},
+        {"n": 400, "cpu_time_ms": 3.2, "instruction_count": 1_600_000, "status": "ok"},
+        {"n": 1600, "cpu_time_ms": 51.0, "instruction_count": 25_600_000, "status": "ok"},
+    ]
+    res_cheat = EmpiricalRatioAnalyzer.verify_complexity("O(n)", fast_quad_cheat, time_limit_ms=2000.0)
+    assert res_cheat["passed"] is False
+    assert res_cheat["verdict"] == "ratio_mismatch"

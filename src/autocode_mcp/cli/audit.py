@@ -63,6 +63,12 @@ def main() -> int:
         help="Run optional single-point mutation testing on the main solution during full audit",
     )
     parser.add_argument(
+        "--mutation-budget",
+        type=int,
+        default=None,
+        help="Maximum mutants evaluated by --mutation-check (1..32, default: 16)",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Promote standalone completeness omissions (missing validator or wrong solutions) to blocking issues",
@@ -102,6 +108,7 @@ def main() -> int:
                 standalone=args.standalone,
                 layout=args.layout,
                 enable_mutation_testing=True if args.mutation_check else None,
+                mutation_budget=args.mutation_budget,
                 strict=args.strict,
             )
             return result.to_dict()
