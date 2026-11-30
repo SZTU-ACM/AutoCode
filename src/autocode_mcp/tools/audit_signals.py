@@ -340,6 +340,8 @@ class _AuditSignalsMixin(_AuditDiscoveryMixin):
         max_near_duplicate_ratio: float = 0.2,
         manifest: AutoCodeManifest | None = None,
         validator_bounds: list[dict[str, Any]] | None = None,
+        statement_var_bounds: dict[str, dict[str, int]] | None = None,
+        declared_input_vars: list[str] | None = None,
     ) -> dict[str, dict]:
         tests_dir = self._resolve_tests_dir(problem_path, standalone=standalone, layout=layout)
         if tests_dir is None or self._find_escaped_entries(problem_path, tests_dir):
@@ -353,6 +355,7 @@ class _AuditSignalsMixin(_AuditDiscoveryMixin):
                 str(tests_dir),
                 manifest=manifest,
                 validator_bounds=validator_bounds,
+                statement_var_bounds=statement_var_bounds,
             ),
         }
         out: dict[str, dict] = {
@@ -362,6 +365,18 @@ class _AuditSignalsMixin(_AuditDiscoveryMixin):
                 "evidence": result,
             }
             for name, result in checks.items()
+        }
+        bc = verifier._check_boundary_coverage(
+            str(tests_dir),
+            manifest=manifest,
+            validator_bounds=validator_bounds,
+            statement_var_bounds=statement_var_bounds,
+            declared_input_vars=declared_input_vars,
+        )
+        out["boundary_coverage"] = {
+            "executed": not bool(bc.get("skipped", False)),
+            "passed": bool(bc.get("passed", True)),
+            "evidence": bc,
         }
         if standalone and not has_tests_manifest:
             out["purpose_coverage"] = {
@@ -415,7 +430,13 @@ class _AuditSignalsMixin(_AuditDiscoveryMixin):
         fitted_comp = emp_ev.get("fitted_complexity")
         r2 = emp_ev.get("r_squared")
         low_snr_noise = (
-            emp_verdict in ("verified_within_noise_floor", "verified_with_cache_jump")
+            emp_verdict
+            in (
+                "verified_within_noise_floor",
+                "verified_with_cache_jump",
+                "verified_fast_constant_dominated",
+                "verified_below_claimed_upper_bound",
+            )
             or (isinstance(r2, int | float) and not isinstance(r2, bool) and float(r2) < 0.5)
             or (
                 fitted_comp == "O(1)"

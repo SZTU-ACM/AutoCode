@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..utils.communication_runner import (
     is_safe_stem,
@@ -54,6 +54,33 @@ class _AuditDiscoveryMixin:
             return None
 
     @classmethod
+    def _find_nested_std_solution(cls, problem_path: Path) -> Path | None:
+        direct = cls._safe_file(problem_path, "solution/std/std.cpp")
+        if direct is not None:
+            return direct
+        std_dir = cls._safe_dir(problem_path, "solution/std")
+        if std_dir is None:
+            return None
+        try:
+            candidates = sorted(
+                p for p in std_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".cpp"
+            )
+        except OSError:
+            return None
+        for preferred in ("std.cpp", "main.cpp", "ac.cpp"):
+            for c in candidates:
+                if c.name.lower() == preferred:
+                    return cls._safe_file(problem_path, f"solution/std/{c.name}")
+        for c in candidates:
+            low = c.name.lower()
+            if not low.startswith(("wrong", "wa", "tle", "mle", "re", "bf")):
+                resolved = cls._safe_file(problem_path, f"solution/std/{c.name}")
+                if resolved is not None:
+                    return resolved
+        return None
+
+    @classmethod
     def _detect_layout(
         cls,
         problem_path: Path,
@@ -72,8 +99,17 @@ class _AuditDiscoveryMixin:
         if (
             cls._safe_dir(problem_path, "data/test") is not None
             or cls._safe_file(problem_path, "solution/std.cpp") is not None
+            or cls._find_nested_std_solution(problem_path) is not None
             or cls._safe_file(problem_path, "statement/zh-cn.md") is not None
             or cls._safe_file(problem_path, "statement/zh.md") is not None
+            or (
+                cls._safe_file(problem_path, "statement.md") is not None
+                and cls._safe_file(problem_path, "problem.xml") is None
+                and (
+                    cls._safe_dir(problem_path, "data") is not None
+                    or cls._safe_dir(problem_path, "tests") is not None
+                )
+            )
         ):
             return "standard_cn"
         return "polygon"
@@ -142,15 +178,32 @@ class _AuditDiscoveryMixin:
                 if found is not None:
                     return found
         candidates = (
-            ("solution/std.cpp", "solutions/sol.cpp", "solutions/std.cpp", "std.cpp", "sol.cpp")
+            (
+                "solution/std.cpp",
+                "solution/std/std.cpp",
+                "solutions/sol.cpp",
+                "solutions/std.cpp",
+                "std.cpp",
+                "sol.cpp",
+            )
             if layout == "standard_cn"
-            else ("solutions/sol.cpp", "solution/std.cpp", "solutions/std.cpp", "sol.cpp", "std.cpp")
+            else (
+                "solutions/sol.cpp",
+                "solution/std.cpp",
+                "solution/std/std.cpp",
+                "solutions/std.cpp",
+                "sol.cpp",
+                "std.cpp",
+            )
         )
         for rel in candidates if standalone else ("solutions/sol.cpp", "sol.cpp"):
             found = self._safe_file(problem_path, rel)
             if found is not None:
                 return found
         if standalone:
+            nested = self._find_nested_std_solution(problem_path)
+            if nested is not None:
+                return nested
             for s in manifest.solutions:
                 if s.role == "reference" and s.path:
                     found = self._safe_file(problem_path, s.path)
@@ -165,8 +218,60 @@ class _AuditDiscoveryMixin:
                             return found
         return None
 
-    def _classify_tpj_source(self, problem_path: Path) -> tuple[Literal["interactive", "spj"], Path] | None:
-        """Detect standalone ``tpj.cc`` / ``tpj.cpp`` and classify as interactive or testlib checker."""
+    @staticmethod
+    def _solution_uses_argv_role(sol_path: Path | None) -> bool:
+        """Detect whether a participant solution reads role/process ID from ``argv[1]``."""
+        if sol_path is None or not sol_path.is_file():
+            return False
+        try:
+            with sol_path.open("r", encoding="utf-8", errors="replace") as f:
+                snippet = f.read(131072)
+        except OSError:
+            return False
+        cleaned = _strip_cpp_comments_and_strings(snippet)
+        return bool(
+            re.search(
+                r"\b(?:atoi|std\s*::\s*stoi|stoi|strtol|strtoul|strcmp)\s*\(\s*argv\s*\[\s*1\s*\]"
+                r"|\bargv\s*\[\s*1\s*\]\s*\[",
+                cleaned,
+            )
+        )
+
+    @staticmethod
+    def _is_custom_external_communicator(tpj_path: Path | None) -> bool:
+        """Return True when communicator uses custom FIFO/fork ABI rather than AutoCode TO/FROM protocol."""
+        if tpj_path is None or not tpj_path.is_file():
+            return False
+        try:
+            with tpj_path.open("r", encoding="utf-8", errors="replace") as f:
+                snippet = f.read(262144)
+        except OSError:
+            return False
+        cleaned = _strip_cpp_comments_and_strings(snippet)
+        uses_autocode_mux = (
+            ('"TO "' in snippet or '"TO\\t"' in snippet)
+            and ('"FROM "' in snippet or '"FROM\\t"' in snippet)
+        ) or ("AUTOCODE_COMM_STAGE" in snippet)
+        if uses_autocode_mux:
+            return False
+        return bool(
+            re.search(r"\b(?:fork|pipe|mkfifo|popen|exec[lv][pe]?)\s*\(", cleaned)
+            or (
+                re.search(r"\bfopen\s*\(\s*argv\s*\[", cleaned)
+                and (
+                    re.search(r"\bargc\s*<\s*(?:[5-9]|[1-9]\d)\b", cleaned)
+                    or re.search(r"\bFILE\s*\*\s*\w+\s*\[\s*[3-9]\d*\s*\]", cleaned)
+                )
+            )
+        )
+
+    def _classify_tpj_source(
+        self, problem_path: Path
+    ) -> tuple[
+        Literal["interactive", "communication_multi_process", "communication_run_twice", "spj"],
+        Path,
+    ] | None:
+        """Detect standalone ``tpj.cc`` / ``tpj.cpp`` and classify as interactive, communication, or checker."""
         for rel in ("tpj.cc", "tpj.cpp", "files/tpj.cc", "files/tpj.cpp"):
             cand = self._safe_file(problem_path, rel)
             if cand is None:
@@ -177,10 +282,24 @@ class _AuditDiscoveryMixin:
             except OSError:
                 continue
             cleaned = _strip_cpp_comments_and_strings(snippet)
-            kind: Literal["interactive", "spj"] = (
-                "interactive" if re.search(r"\bregisterInteraction\s*\(", cleaned) else "spj"
+            if re.search(r"\bregisterInteraction\s*\(", cleaned):
+                return "interactive", cand
+            if "AUTOCODE_COMM_STAGE" in snippet:
+                return "communication_run_twice", cand
+            is_multi_proc = bool(
+                re.search(r"\b(?:fork|pipe|mkfifo|popen|exec[lv][pe]?)\s*\(", cleaned)
+                or (
+                    re.search(r"\bfopen\s*\(\s*argv\s*\[", cleaned)
+                    and (
+                        re.search(r"\bargc\s*<\s*(?:[5-9]|[1-9]\d)\b", cleaned)
+                        or re.search(r"\bFILE\s*\*\s*\w+\s*\[\s*[3-9]\d*\s*\]", cleaned)
+                    )
+                )
+                or ('"TO "' in snippet and '"FROM "' in snippet)
             )
-            return kind, cand
+            if is_multi_proc:
+                return "communication_multi_process", cand
+            return "spj", cand
         return None
 
     def _find_validator_source(self, problem_path: Path, *, standalone: bool = False) -> Path | None:
@@ -274,6 +393,8 @@ class _AuditDiscoveryMixin:
             (
                 "files/gen.cpp",
                 "files/generator.cpp",
+                "files/generate.cpp",
+                "data/generate.cpp",
                 "data/generator.cpp",
                 "data/gen.cpp",
                 "generator/generator.cpp",
@@ -282,6 +403,7 @@ class _AuditDiscoveryMixin:
                 "gen/gen.cpp",
                 "testdata/generator.cpp",
                 "testdata/gen.cpp",
+                "generate.cpp",
                 "generator.cpp",
                 "gen.cpp",
             )
@@ -395,14 +517,14 @@ class _AuditDiscoveryMixin:
 
         return tl_ms, ml_mb
 
-    def _infer_standalone_limits(
+    def _infer_standalone_limits_detailed(
         self,
         problem_path: Path,
         *,
         layout: Literal["auto", "autocode", "standard_cn", "polygon", "hydro"] = "auto",
         statement_path: str | None = None,
-    ) -> tuple[int, int]:
-        """Infer (time_limit_ms, memory_limit_mb) from config files, falling back to statement header."""
+    ) -> dict[str, Any]:
+        """Infer limits plus provenance (`config` / `statement` / `default_fallback`) and missing flags."""
         import yaml
 
         from ..utils.exporters import _parse_hydro_mem_mb, _parse_hydro_time_ms
@@ -491,11 +613,18 @@ class _AuditDiscoveryMixin:
         )
         found_tl: int | None = None
         found_ml: int | None = None
+        config_has_tl = False
+        config_has_ml = False
+        if self._safe_file(problem_path, ".autocode/manifest.json") is not None:
+            config_has_tl = True
+            config_has_ml = True
         for fn in order:
             got = fn()
             if got is not None:
                 found_tl = got[0] if got[0] is not None else found_tl
                 found_ml = got[1] if got[1] is not None else found_ml
+                config_has_tl = found_tl is not None
+                config_has_ml = found_ml is not None
                 break
         if found_tl is None and found_ml is None:
             for rel_fn, export_rel in (
@@ -507,19 +636,54 @@ class _AuditDiscoveryMixin:
                 if got is not None:
                     found_tl = got[0] if got[0] is not None else found_tl
                     found_ml = got[1] if got[1] is not None else found_ml
+                    config_has_tl = found_tl is not None
+                    config_has_ml = found_ml is not None
                     break
-        if found_tl is None or found_ml is None:
-            stmt_tl, stmt_ml = self._parse_statement_limits(
-                problem_path, statement_path=statement_path, layout=layout
-            )
-            if found_tl is None:
-                found_tl = stmt_tl
-            if found_ml is None:
-                found_ml = stmt_ml
-        return (
-            found_tl if found_tl is not None else tl_ms,
-            found_ml if found_ml is not None else ml_mb,
+
+        stmt_tl, stmt_ml = self._parse_statement_limits(
+            problem_path, statement_path=statement_path, layout=layout
         )
+        if found_tl is None:
+            found_tl = stmt_tl
+        if found_ml is None:
+            found_ml = stmt_ml
+
+        missing_stmt_limits: list[str] = []
+        if stmt_tl is None and not config_has_tl:
+            missing_stmt_limits.append("time_limit")
+        if stmt_ml is None and not config_has_ml:
+            missing_stmt_limits.append("memory_limit")
+
+        if config_has_tl and config_has_ml:
+            limits_source = "config"
+        elif found_tl is not None and found_ml is not None:
+            limits_source = "config" if (config_has_tl or config_has_ml) else "statement"
+        else:
+            limits_source = "default_fallback"
+
+        return {
+            "time_limit_ms": found_tl if found_tl is not None else tl_ms,
+            "memory_limit_mb": found_ml if found_ml is not None else ml_mb,
+            "limits_source": limits_source,
+            "statement_has_time_limit": stmt_tl is not None,
+            "statement_has_memory_limit": stmt_ml is not None,
+            "config_has_time_limit": config_has_tl,
+            "config_has_memory_limit": config_has_ml,
+            "missing_statement_limits": missing_stmt_limits,
+        }
+
+    def _infer_standalone_limits(
+        self,
+        problem_path: Path,
+        *,
+        layout: Literal["auto", "autocode", "standard_cn", "polygon", "hydro"] = "auto",
+        statement_path: str | None = None,
+    ) -> tuple[int, int]:
+        """Infer (time_limit_ms, memory_limit_mb) from config files, falling back to statement header."""
+        detail = self._infer_standalone_limits_detailed(
+            problem_path, layout=layout, statement_path=statement_path
+        )
+        return int(detail["time_limit_ms"]), int(detail["memory_limit_mb"])
 
     def _infer_standalone_manifest(
         self,
@@ -543,6 +707,14 @@ class _AuditDiscoveryMixin:
             return None
 
         poly_meta = self._parse_polygon_xml_safe(problem_path)
+
+        real_root = problem_path.resolve()
+
+        def _rel_safe(p: Path) -> str:
+            try:
+                return p.resolve().relative_to(real_root).as_posix()
+            except ValueError:
+                return p.name
 
         if _first_existing(
             ("files/interactor.cpp", "interactor/interactor.cpp", "interactor.cpp", "testdata/interactor.cpp")
@@ -629,14 +801,38 @@ class _AuditDiscoveryMixin:
             special_judge = True
             stress_comparison = "checker"
         elif (tpj_info := self._classify_tpj_source(problem_path)) is not None:
-            if tpj_info[0] == "interactive":
+            tpj_kind, tpj_path = tpj_info
+            if tpj_kind == "interactive":
                 problem_type = "interactive"
                 interactive = True
                 oracle_mode = "interactor_only"
+            elif tpj_kind in ("communication_multi_process", "communication_run_twice"):
+                problem_type = "communication"
+                oracle_mode = "interactor_only"
+                protocol = ProtocolConfig(
+                    mode="run_twice" if tpj_kind == "communication_run_twice" else "multi_process",
+                    communicator_file=_rel_safe(tpj_path),
+                )
             else:
-                problem_type = "spj"
-                special_judge = True
-                stress_comparison = "checker"
+                # Peek main solution for argv[1] role dispatch with tpj judge
+                probe_sol = None
+                for probe_rel in ("solution/std.cpp", "solution/std/std.cpp", "solutions/sol.cpp", "std.cpp", "sol.cpp"):
+                    probe_sol = self._safe_file(problem_path, probe_rel)
+                    if probe_sol is not None:
+                        break
+                if probe_sol is None:
+                    probe_sol = self._find_nested_std_solution(problem_path)
+                if self._solution_uses_argv_role(probe_sol):
+                    problem_type = "communication"
+                    oracle_mode = "interactor_only"
+                    protocol = ProtocolConfig(
+                        mode="multi_process",
+                        communicator_file=_rel_safe(tpj_path),
+                    )
+                else:
+                    problem_type = "spj"
+                    special_judge = True
+                    stress_comparison = "checker"
 
         stmt_candidates = (
             (
@@ -721,11 +917,29 @@ class _AuditDiscoveryMixin:
 
         if not has_poly_main:
             main_candidates = (
-                ("solution/std.cpp", "solutions/sol.cpp", "solutions/std.cpp", "std.cpp", "sol.cpp")
+                (
+                    "solution/std.cpp",
+                    "solution/std/std.cpp",
+                    "solutions/sol.cpp",
+                    "solutions/std.cpp",
+                    "std.cpp",
+                    "sol.cpp",
+                )
                 if layout == "standard_cn"
-                else ("solutions/sol.cpp", "solution/std.cpp", "solutions/std.cpp", "sol.cpp", "std.cpp")
+                else (
+                    "solutions/sol.cpp",
+                    "solution/std.cpp",
+                    "solution/std/std.cpp",
+                    "solutions/std.cpp",
+                    "sol.cpp",
+                    "std.cpp",
+                )
             )
             main_rel = _first_existing(main_candidates)
+            if main_rel is None:
+                nested_std = self._find_nested_std_solution(problem_path)
+                if nested_std is not None:
+                    main_rel = _rel_safe(nested_std)
             if main_rel is not None and main_rel not in seen_paths:
                 seen_paths.add(main_rel)
                 main_name = _unique_name("sol")
@@ -754,7 +968,6 @@ class _AuditDiscoveryMixin:
             )
 
         seen_names.update({"sol", "brute"})
-        real_root = problem_path.resolve()
         for wrong_file in discover_wrong_solution_files(problem_path):
             try:
                 rel_wrong = wrong_file.resolve().relative_to(real_root).as_posix()

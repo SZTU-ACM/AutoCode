@@ -784,3 +784,93 @@ def test_standard_cn_limits_generator_portability_and_strict_wrong_compile(
         w.get("gate") == "portability_warning" and "bits/stdc++.h" in w.get("reason", "")
         for w in rep["risk_report"]["warnings"]
     )
+
+
+def test_v420_multiprocess_protocol_probe_and_nested_standard_cn(tmp_path: Path) -> None:
+    """Cover v4.2.0 #2 (multi-process tpj.cc + protocol boundary probe) and #7 (nested solution/std/std.cpp)."""
+    import asyncio
+
+    # 1. Multi-process FIFO communicator (`tpj.cc`) + `atoi(argv[1])` participant + [0, 2^32-1] vs [1, 4] bug
+    comm_pkg = tmp_path / "party_comm"
+    for d in ("statement", "solution", "data/test"):
+        (comm_pkg / d).mkdir(parents=True, exist_ok=True)
+    (comm_pkg / "statement" / "zh-cn.md").write_text(
+        "# 多进程通信\n\n时间限制：2000 ms；内存限制：256 MiB。\n\n"
+        "## 输入描述\n输入整数 $a,b,c,d$，其中 $0\\le a,b,c,d<2^{32}$。\n"
+        "- `? x`：表示提问 $x$，其中 $0\\le x<2^{32}$。\n\n"
+        "## 输出描述\n输出 `? x` 或 `! x`。\n\n"
+        "## 样例\n### 输入\n```text\n1 2 3 4\n```\n### 输出\n```text\n0\n```\n",
+        encoding="utf-8",
+    )
+    (comm_pkg / "tutorial.md").write_text("# Editorial\n\n" + "Encode id in high bits of x. " * 6, encoding="utf-8")
+    (comm_pkg / "tpj.cc").write_text(
+        "#include <cstdio>\n"
+        "FILE *from[5], *to[5];\n"
+        "int main(int argc, char* argv[]) {\n"
+        "    if (argc < 11) return 1;\n"
+        "    for (int i = 0; i < 5; ++i) { from[i] = fopen(argv[1 + 2 * i], \"r\"); to[i] = fopen(argv[2 + 2 * i], \"w\"); }\n"
+        "    unsigned long long x = 1;\n"
+        "    if (fscanf(from[1], \"%llu\", &x) != 1) return 1;\n"
+        "    if (x < 1 || x > 4) return 1;\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (comm_pkg / "solution" / "std.cpp").write_text(
+        "#include <cstdlib>\n"
+        "#include <iostream>\n"
+        "int main(int argc, char* argv[]) {\n"
+        "    int id = std::atoi(argv[1]);\n"
+        "    std::cout << id << '\\n';\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (comm_pkg / "data" / "generate.cpp").write_text(
+        "#include <iostream>\nint main(){ std::cout << \"1 2 3 4\\n\"; return 0; }\n",
+        encoding="utf-8",
+    )
+    (comm_pkg / "data" / "test" / "1.in").write_text("1 2 3 4\n", encoding="utf-8")
+
+    tool = ProblemAuditTool()
+    inferred = tool._infer_standalone_manifest(comm_pkg, layout="standard_cn")
+    assert inferred.problem_type == "communication"
+    assert inferred.protocol is not None and inferred.protocol.mode == "multi_process"
+    res_comm = asyncio.run(tool.execute(str(comm_pkg), mode="full", standalone=True, strict=True))
+    assert res_comm.success
+    assert res_comm.data["decision"] == "no_go"
+    assert res_comm.data["quality_signals"]["sanitizer_check"]["applicable"] is False
+    pb_sig = res_comm.data["quality_signals"]["protocol_boundary_probe"]
+    assert pb_sig["executed"] is True and pb_sig["passed"] is False
+    assert any(b.get("gate") == "protocol_boundary_probe" and "tpj.cc:8" in b.get("reason", "") for b in res_comm.data["blocking_issues"])
+
+    # 2. Nested `solution/std/std.cpp` + `data/generate.cpp` + semantic `.in/.out` + root `statement.md`
+    nested_pkg = tmp_path / "sakurada"
+    for d in ("statement", "solution/std", "data/test"):
+        (nested_pkg / d).mkdir(parents=True, exist_ok=True)
+    (nested_pkg / "statement.md").write_text(
+        "# Nested Layout\n\n时间限制：1000 ms；内存限制：256 MiB。\n\n"
+        "## 输入格式\n输入正整数 $n$（$1\\le n\\le 10$）。\n\n"
+        "## 输出格式\n输出 $n$。\n\n"
+        "## 样例\n### 输入\n```text\n1\n```\n### 输出\n```text\n1\n```\n",
+        encoding="utf-8",
+    )
+    (nested_pkg / "tutorial.md").write_text("# Editorial\n\n" + "Output n directly in O(1) time. " * 6, encoding="utf-8")
+    (nested_pkg / "solution" / "std" / "std.cpp").write_text(
+        "// Time Complexity: O(1)\n#include <iostream>\nint main(){int n; if(std::cin>>n) std::cout<<n<<'\\n';}\n",
+        encoding="utf-8",
+    )
+    (nested_pkg / "data" / "generate.cpp").write_text(
+        "#include <cstdlib>\n#include <iostream>\nint main(int argc, char* argv[]){int n=argc>3?std::atoi(argv[3]):5; std::cout<<n<<'\\n';}\n",
+        encoding="utf-8",
+    )
+    for stem, n_val in (("deep_chain", 1), ("alternating", 10)):
+        (nested_pkg / "data" / "test" / f"{stem}.in").write_text(f"{n_val}\n", encoding="utf-8")
+        (nested_pkg / "data" / "test" / f"{stem}.out").write_text(f"{n_val}\n", encoding="utf-8")
+
+    res_nested = asyncio.run(tool.execute(str(nested_pkg), mode="full", standalone=True))
+    assert res_nested.success
+    assert res_nested.data["detected_layout"] == "standard_cn"
+    assert res_nested.data["structural_signals"]["main_solution_source"]["passed"] is True
+    assert res_nested.data["quality_signals"]["file_count"]["passed"] is True
+    assert res_nested.data["quality_signals"]["answer_consistency"]["passed"] is True

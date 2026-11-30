@@ -81,6 +81,7 @@ def test_audit_schema_from_model():
         "standalone",
         "layout",
         "enable_mutation_testing",
+        "mutation_budget",
         "strict",
     }
     assert props["problem_dir"]["type"] == "string"
@@ -93,6 +94,9 @@ def test_audit_schema_from_model():
     assert props["layout"]["enum"] == ["auto", "autocode", "standard_cn", "polygon", "hydro"]
     assert props["layout"]["default"] == "auto"
     assert _non_null(props["enable_mutation_testing"])["type"] == "boolean"
+    assert _non_null(props["mutation_budget"])["type"] == "integer"
+    assert _non_null(props["mutation_budget"])["minimum"] == 1
+    assert _non_null(props["mutation_budget"])["maximum"] == 32
     assert props["strict"]["type"] == "boolean"
     assert props["strict"]["default"] is False
     # report_path is optional (absent from required, nullable string)

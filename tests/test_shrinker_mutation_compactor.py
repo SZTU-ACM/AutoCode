@@ -26,6 +26,7 @@ from autocode_mcp.utils.platform import get_exe_extension
 from autocode_mcp.utils.shrinker import shrink_counterexample
 from autocode_mcp.utils.test_compactor import compact_test_suite, merge_coverage_matrices
 from autocode_mcp.workflow import load_manifest, save_manifest
+from autocode_mcp.workflow.manifest import default_manifest
 
 
 def _snapshot_tree(root: Path) -> set[tuple[str, bytes]]:
@@ -808,6 +809,109 @@ int main() {
     assert mul_line in active_ll_lines
     assert mod_line not in active_ll_lines
     assert "safe_range_mod_bounded" in [f["reason"] for f in rep_mod["equivalent_mutants"]]
+
+
+def test_v420_mutation_budget_constant_offset_cmp_and_fuzz_equivalence_filter(tmp_path: Path) -> None:
+    """Cover v4.2.0 #4: budget=16, constant_offset_cmp (±1), over-provisioned cap, and fuzz equivalence filter."""
+    import asyncio
+
+    assert default_manifest("MutV420").audit_gates.mutation_budget == 16
+
+    # 1. constant_offset_cmp + static overprovisioned sieve capacity filter
+    code = """
+#include <iostream>
+#include <vector>
+using namespace std;
+const int MAXV = 1000005;
+int main() {
+    int n, k;
+    cin >> n >> k;
+    vector<int> b;
+    for (int i = 0; i <= MAXV; ++i) {
+        if (i < n && i > 0) b.push_back(i);
+    }
+    if ((int)b.size() < k - 2) {
+        cout << "NO\\n";
+        return 0;
+    }
+    cout << b.size() << "\\n";
+    return 0;
+}
+"""
+    rep = generate_cpp_mutants_report(code, budget=16, n_max=100000)
+    const_muts = [m for m in rep["mutants"] if m["mutation_type"] == "constant_offset_cmp"]
+    mut_texts = [(m["original"], m["mutated"]) for m in const_muts]
+    assert any("i > 0" in orig and "i > 1" in mut for orig, mut in mut_texts), mut_texts
+    assert any("k - 2" in orig and "k - 3" in mut for orig, mut in mut_texts), mut_texts
+    assert "overprovisioned_capacity_bound" in [f["reason"] for f in rep["equivalent_mutants"]]
+
+    # 2. Fuzz equivalence filter separates equivalent survivor from real test-gap survivor
+    pdir = tmp_path / "fuzz_mut_pkg"
+    for d in ("files", "solutions", "tests"):
+        (pdir / d).mkdir(parents=True, exist_ok=True)
+    sol_src = pdir / "solutions" / "sol.cpp"
+    # Official tests miss n=1 (so `if (n > 1)` -> `if (n > 2)`? No: `if (n > 0)` is true on official tests & fuzz,
+    # while `if (n >= 2)` vs `n > 2` triggers on fuzz n=2! Better yet:
+    # - `const int dummy = 0; if (dummy >= 0) ans += n;` -> `dummy > 0` is NON-equivalent and caught by fuzz!
+    # - `if (n == -999) ans = 0;`? Even cleaner: `int slack = 0; if (slack <= 10) ans = n;` -> `slack < 10` is EQUIVALENT everywhere!
+    sol_src.write_text(
+        "#include <iostream>\n"
+        "int main() {\n"
+        "    int n; std::cin >> n;\n"
+        "    int slack = 0;\n"
+        "    if (slack <= 10) {\n"
+        "        if (n > 1) std::cout << n * 2 << '\\n';\n"
+        "        else std::cout << n * 2 << '\\n';\n"
+        "    }\n"
+        "    if (n <= 5) std::cout << 1 << '\\n';\n"
+        "    else std::cout << 2 << '\\n';\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    gen_src = pdir / "files" / "gen.cpp"
+    gen_src.write_text(
+        "#include <cstdlib>\n"
+        "#include <iostream>\n"
+        "int main(int argc, char* argv[]) {\n"
+        "    int seed = argc > 1 ? std::atoi(argv[1]) : 1;\n"
+        "    int n = 1 + (seed % 15);\n"
+        "    std::cout << n << '\\n';\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Official tests only cover n=1 and n=20 (so BOTH `slack <= 10` -> `slack < 10` AND `n <= 5` -> `n < 5` survive official tests)
+    for idx, n_val in enumerate((1, 20), start=1):
+        (pdir / "tests" / f"{idx:02d}.in").write_text(f"{n_val}\n", encoding="utf-8")
+        out_line2 = 1 if n_val <= 5 else 2
+        (pdir / "tests" / f"{idx:02d}.ans").write_text(f"{n_val * 2}\n{out_line2}\n", encoding="utf-8")
+
+    manifest = load_manifest(str(pdir))
+    if manifest is None:
+        manifest = default_manifest("FuzzMut")
+    exe_ext = get_exe_extension()
+    sol_bin = tmp_path / f"sol{exe_ext}"
+    gen_bin = tmp_path / f"gen{exe_ext}"
+    assert asyncio.run(compile_cpp(str(sol_src), str(sol_bin), use_cache=False)).success
+    assert asyncio.run(compile_cpp(str(gen_src), str(gen_bin), use_cache=False)).success
+
+    res_mut = asyncio.run(
+        run_mutation_testing(
+            str(pdir),
+            str(pdir / "tests"),
+            manifest=manifest,
+            sol_source=sol_src,
+            budget=16,
+            generator_bin=str(gen_bin),
+            std_bin=str(sol_bin),
+            fuzz_equivalence_rounds=60,
+        )
+    )
+    assert res_mut["executed"] is True
+    assert res_mut["fuzz_equivalence_filtered"] >= 1
+    assert any("slack <= 10" in str(m.get("original")) for m in res_mut["fuzz_equivalent_mutants"])
+    assert any("n <= 5" in str(s.get("original")) and s.get("fuzz_confirmed_non_equivalent") is True for s in res_mut["survivors"]), res_mut["survivors"]
 
 
 def test_type_hacks_absent_in_t2b_sources() -> None:

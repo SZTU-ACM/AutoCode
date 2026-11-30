@@ -35,6 +35,17 @@ Your mission is to break weak test suites, expose statement ambiguities, catch s
   - **Hybrid brute + degenerate fast branch** (`WA`/`TLE`): push any divide-and-conquer cheat threshold to $B_{\text{cheat}}$ ($\approx 1.5\times 10^8$ ops in 1-2s, never copying `sol.cpp`'s threshold constant!) with exact brute below and a degenerate missing-boundary formula above;
   - **Randomized greedy rollout / SLF-SPFA heuristic** (`WA`/`TLE`): for constructive or `YES-NO` reachability/game problems, build a hybrid "small exact DP + 30-50 random greedy rollouts" cheater and kill it with narrow-corridor unique-solution hacks in `tests/hack/`; for positive-weight shortest-path problems claiming to hack SPFA, test both queue SPFA and deque SLF-SPFA variants.
 
+### Mandatory Archetype Adversarial Checklist (By Problem Class)
+
+Because `gcov` coverage and single-point AST mutations cannot detect structural family absences or high-order heuristics, ALWAYS execute the matching templates whenever the problem falls into these classes:
+
+1. **Graph Bipartite / Odd-Cycle / Structural Witnesses**: synthesize truncated short-cycle detectors (checking only odd cycles of length $\le 3$, $\le 5$, $\le 7$) and ensure `NO` / hard instances include long minimal odd cycles (length $\ge 9$) so short-cycle heuristics cannot `100% AC`.
+2. **Shortest-Path Anti-SPFA**: test the full 4-variant SPFA suite — **`SLF + Swap`**, **`LLL + SLF`**, **`mcfx` hybrid**, and **shuffled adjacency-list order** — and add smooth-gradient grid/layered-chain killer tests targeting TLE even with `SLF + Swap`.
+3. **Sqrt-Decomposition / Piecewise Threshold Hybrids**: inflate the brute/DP cutoff threshold by **$2.5\times\text{–}3\times$** over `sol.cpp` (accounting for `-O2` constant speedup, e.g., $4000 \to 10000$) paired with aggressive fast-branch truncation (e.g., $\le 2$ reflections or $2n+4$ DP layers), and verify extreme tests defeat it.
+4. **String / Sequence Equality & Persistent Hashing**: synthesize single `uint64` (`base=131/13331`) and `uint32` rolling polynomial hash wrong solutions; inject algebraic hash collisions (`[1, 0]` vs `[0, base]`, Thue-Morse pairs, and birthday-paradox collisions for `uint32`).
+5. **Grid / State-Space Pursuit & Constructive Search**: synthesize fixed-width ($W=64$ and $W=128$) uniform-sampling + endpoint-preserving Bidirectional Beam Search cheaters and construct narrow-bottleneck multi-fork counterexamples.
+6. **Interactive / Communication Protocol Boundaries**: inject positive boundary probes at every protocol legal endpoint ($L$, $L+1$, $R$, e.g. $0$ and $2^{32}-1$) to verify the judge/interactor never rejects legal boundary messages.
+
 ### 3. Hack Feedback Loop & Zero-AI CI Persistence
 - Run `problem_verify_tests(verify_types=["wrong_solution_kill", "coverage"])`.
 - For every surviving wrong solution, `expected_verdict_matched: false` mismatch, or uncovered branch in `sol.cpp`:

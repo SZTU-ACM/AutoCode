@@ -873,6 +873,55 @@ class EmpiricalRatioAnalyzer:
             extra_meta["exponential_fit"] = exponential_fit
 
         if not is_alpha_match:
+            if fit_model == "exponential" and exponential_fit is not None:
+                exp_lo, exp_hi = exponential_fit["expected_base_range"]
+                exceeds_upper = float(exponential_fit["base"]) > float(exp_hi)
+                below_lower = float(exponential_fit["base"]) < float(exp_lo)
+            else:
+                exceeds_upper = alpha > expected_range[1]
+                below_lower = alpha < expected_range[0]
+
+            # 1. Constant/sieve-dominated fast solutions (<150ms, well below TL) must never fail
+            #    as long as measured growth does not exceed claimed upper bound.
+            if not exceeds_upper and peak_time < 150.0 and peak_headroom < 0.15:
+                return {
+                    "passed": True,
+                    "verdict": "verified_fast_constant_dominated",
+                    "claimed_complexity": norm_claimed,
+                    "fitted_complexity": norm_claimed,
+                    "fitted_alpha": round(alpha, 2),
+                    "r_squared": round(r_squared, 3),
+                    "samples": samples,
+                    "growth_ratios": growth_ratios,
+                    "max_scale_headroom_ratio": round(headroom_ratio, 3),
+                    "noise_floor_note": (
+                        f"Peak runtime {peak_time:.2f}ms < 150ms (headroom={peak_headroom:.3f}) and growth "
+                        f"does not exceed claimed upper bound {norm_claimed}."
+                    ),
+                    **extra_meta,
+                }
+
+            # 2. Strictly-below-claimed / piecewise-hybrid solutions (e.g. negative slope when large-n
+            #    branch is faster than small-n branch) are non-blocking when headroom < 50%.
+            if below_lower and not exceeds_upper and peak_headroom < 0.50:
+                return {
+                    "passed": True,
+                    "verdict": "verified_below_claimed_upper_bound",
+                    "growth_direction": "below_claimed",
+                    "claimed_complexity": norm_claimed,
+                    "fitted_complexity": norm_claimed,
+                    "fitted_alpha": round(alpha, 2),
+                    "r_squared": round(r_squared, 3),
+                    "samples": samples,
+                    "growth_ratios": growth_ratios,
+                    "max_scale_headroom_ratio": round(headroom_ratio, 3),
+                    "note": (
+                        f"Measured growth is strictly below claimed upper bound {norm_claimed} "
+                        f"(peak={peak_time:.2f}ms, headroom={peak_headroom:.3f})."
+                    ),
+                    **extra_meta,
+                }
+
             if not is_instruction_metric:
                 if fit_model == "exponential" and exponential_fit is not None:
                     exp_hi = exponential_fit["expected_base_range"][1]

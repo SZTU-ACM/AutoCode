@@ -364,7 +364,7 @@ class AuditGates(BaseModel):
     max_duplicate_input_ratio: float = Field(default=0.2, ge=0, le=1)
     min_difficulty_confidence: float = Field(default=0.5, ge=0, le=1)
     enable_mutation_testing: bool = False
-    mutation_budget: int = Field(default=6, ge=1, le=12)
+    mutation_budget: int = Field(default=16, ge=1, le=32)
     fail_on_mutation_survival: bool = False
     require_scale_continuity: bool = False
     min_branch_coverage: float | None = Field(
